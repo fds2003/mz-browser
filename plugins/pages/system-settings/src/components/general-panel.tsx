@@ -182,7 +182,8 @@ export const GeneralPanel: React.FC = () => {
       setLoadingTemplates(true);
       try {
         const response = await listTemplates({
-          pagination: { page: 1, page_size: 100 },
+          page: 1,
+          page_size: 100,
         });
         setTemplates(response.items);
       } catch (error) {

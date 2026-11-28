@@ -504,14 +504,14 @@ pub async fn list_browser_kernels(
 }
 
 pub async fn get_browser_kernel(
-    pool: &DbPool,
+    executor: impl sqlx::Executor<'_, Database = crate::database::Db>,
     kernel_id: &str,
 ) -> Result<Option<BrowserKernelVersion>, String> {
     sqlx::query_as::<_, BrowserKernelVersion>(&format!(
         "{KERNEL_SELECT} WHERE a.kernel_id = $1 LIMIT 1"
     ))
     .bind(kernel_id.trim())
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|error| error.to_string())
 }
@@ -545,7 +545,16 @@ pub async fn bind_environment_kernel(
     environment_uuid: Uuid,
     kernel_id: &str,
 ) -> Result<(), String> {
-    if get_browser_kernel(pool, kernel_id).await?.is_none() {
+    let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
+    bind_environment_kernel_in(&mut conn, environment_uuid, kernel_id).await
+}
+
+pub(crate) async fn bind_environment_kernel_in(
+    conn: &mut sqlx::SqliteConnection,
+    environment_uuid: Uuid,
+    kernel_id: &str,
+) -> Result<(), String> {
+    if get_browser_kernel(&mut *conn, kernel_id).await?.is_none() {
         return Err(format!(
             "Browser kernel does not exist: {}",
             kernel_id.trim()
@@ -562,7 +571,7 @@ pub async fn bind_environment_kernel(
     )
     .bind(environment_uuid)
     .bind(kernel_id.trim())
-    .execute(pool)
+    .execute(conn)
     .await
     .map_err(|error| error.to_string())?;
     Ok(())

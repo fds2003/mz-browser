@@ -18,6 +18,7 @@ pub struct EnvironmentFilters {
     pub status: Option<String>,
     pub group_uuid: Option<Uuid>,
     pub tag_uuids: Option<Vec<Uuid>>,
+    pub uuids: Option<Vec<Uuid>>,
     pub created_from: Option<String>,
     pub created_to: Option<String>,
 }

@@ -208,8 +208,8 @@ async fn download_extension_with_retry(
 
 /// 下载扩展文件
 async fn download_extension(
-    app: &tauri::AppHandle,
-    env_id: &str,
+    _app: &tauri::AppHandle,
+    _env_id: &str,
     ext: &super::types::ExtensionInfo,
     crx_path: &Path,
 ) -> Result<()> {

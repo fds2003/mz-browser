@@ -1,6 +1,14 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
+};
 
 use serde::Serialize;
+
+/// 复用全局 sysinfo::System 实例，避免每次轮询进程都重新分配大块系统快照内存
+static SHARED_PROCESS_SYSTEM: LazyLock<Mutex<sysinfo::System>> =
+    LazyLock::new(|| Mutex::new(sysinfo::System::new()));
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProcessInfo {
@@ -50,32 +58,62 @@ fn process_matches_candidate(
     false
 }
 
+/// 校验允许终止的目标 PID，防止误杀系统空闲进程 (0) 或当前主进程自身。
+fn validate_kill_target(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("拒绝终止 PID 为 0 的系统进程".to_string());
+    }
+    if pid == std::process::id() {
+        return Err("拒绝终止当前应用主进程".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub mod finder {
     use super::*;
 
+    struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     /// 杀死指定进程
     pub fn kill_process(pid: u32) -> Result<(), String> {
-        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
 
-        unsafe {
-            let process_handle =
-                OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|e| e.to_string())?;
+        validate_kill_target(pid)?;
 
-            TerminateProcess(process_handle, 0).map_err(|e| e.to_string())?;
-            CloseHandle(process_handle).map_err(|e| e.to_string())?;
+        unsafe {
+            let process_handle = OwnedHandle(
+                OpenProcess(PROCESS_TERMINATE, false, pid).map_err(|e| e.to_string())?,
+            );
+
+            TerminateProcess(process_handle.0, 0).map_err(|e| e.to_string())?;
         }
 
         Ok(())
     }
 
-    /// 查找指定进程的 PID 和路径
+    /// 查找指定进程的 PID 和路径（仅刷新进程基础信息与可执行路径，跳过环境变量/磁盘等高开销采集）
     fn find_process_sysinfo(process_pattern: &[String]) -> HashSet<(String, u32, Option<PathBuf>)> {
-        use sysinfo::System;
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
 
-        let mut sys = System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let Ok(mut sys) = SHARED_PROCESS_SYSTEM.lock() else {
+            return HashSet::new();
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
 
         sys.processes()
             .iter()
@@ -99,7 +137,7 @@ pub mod finder {
     fn get_process_path_by_pid(pid: u32) -> Option<PathBuf> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
-        use windows::Win32::Foundation::{CloseHandle, GetLastError, HMODULE, MAX_PATH};
+        use windows::Win32::Foundation::{GetLastError, HMODULE, MAX_PATH};
         use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
         use windows::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
@@ -110,13 +148,13 @@ pub mod finder {
             let process_handle = if let Ok(process_handle) =
                 OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
             {
-                process_handle
+                OwnedHandle(process_handle)
             } else {
                 log::debug!("无法打开进程 (PID: {}): {:?}", pid, GetLastError());
                 return None;
             };
 
-            if process_handle.is_invalid() {
+            if process_handle.0.is_invalid() {
                 log::debug!("无法打开进程 (PID: {}): {:?}", pid, GetLastError());
                 return None;
             }
@@ -124,13 +162,10 @@ pub mod finder {
             // 创建一个缓冲区来接收路径
             let mut path_buffer: Vec<u16> = vec![0; MAX_PATH as usize];
             let path_len = GetModuleFileNameExW(
-                Some(process_handle),
+                Some(process_handle.0),
                 Some(HMODULE::default()),
                 &mut path_buffer,
             );
-
-            // 关闭进程句柄
-            let _ = CloseHandle(process_handle); // 忽略关闭结果
 
             if path_len == 0 {
                 log::debug!("无法获取进程路径 (PID: {}): {:?}", pid, GetLastError());
@@ -187,6 +222,14 @@ pub mod finder {
         let _ = child.wait();
         assert!(result.is_ok(), "{result:?}");
     }
+
+    #[test]
+    fn rejects_zero_and_current_process_pid() {
+        assert!(validate_kill_target(0).is_err());
+        assert!(validate_kill_target(std::process::id()).is_err());
+        assert!(kill_process(0).is_err());
+        assert!(kill_process(std::process::id()).is_err());
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -195,8 +238,16 @@ pub mod finder {
     use sysinfo::{Pid, System};
 
     pub fn find_process(process_pattern: &[String]) -> HashSet<(String, u32, Option<PathBuf>)> {
-        let mut sys = System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+
+        let Ok(mut sys) = SHARED_PROCESS_SYSTEM.lock() else {
+            return HashSet::new();
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
 
         sys.processes()
             .iter()
@@ -218,9 +269,12 @@ pub mod finder {
 
     /// 杀死指定进程
     pub fn kill_process(pid: u32) -> Result<(), String> {
-        let sys = System::new();
+        validate_kill_target(pid)?;
+        let target_pid = Pid::from_u32(pid);
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[target_pid]), true);
 
-        if let Some(process) = sys.process(Pid::from_u32(pid)) {
+        if let Some(process) = sys.process(target_pid) {
             process.kill();
             Ok(())
         } else {
@@ -229,12 +283,10 @@ pub mod finder {
     }
 }
 
-#[tauri::command]
-pub fn kill_process(pid: u32) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    return finder::kill_process(pid);
-    #[cfg(not(target_os = "windows"))]
-    return finder::kill_process(pid);
+/// 终止指定进程（仅限内部调用，不再暴露为前端 Tauri Command）
+#[allow(dead_code)]
+pub(crate) fn kill_process(pid: u32) -> Result<(), String> {
+    finder::kill_process(pid)
 }
 
 #[tauri::command]

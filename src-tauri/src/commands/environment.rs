@@ -190,6 +190,13 @@ pub async fn get_all_environment_statuses()
     KernelService::get_all_environment_statuses().await
 }
 
+#[tauri::command]
+pub async fn trim_environments_memory(
+    env_uuid: Option<String>,
+) -> Result<crate::infrastructure::runtime::TrimMemoryReport> {
+    KernelService::trim_environment_memory(env_uuid).await
+}
+
 // ============================================================================
 // 环境同步命令
 // ============================================================================

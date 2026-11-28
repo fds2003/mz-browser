@@ -92,7 +92,7 @@ const App: React.FC<AppProps> = ({ mode = 'main' }) => {
       if ('requestIdleCallback' in window) {
         idleCallbackId = window.requestIdleCallback(startLoading, { timeout: 2000 });
       } else {
-        idleCallbackId = window.setTimeout(startLoading, 0);
+        idleCallbackId = globalThis.setTimeout(startLoading, 0);
       }
     };
 
@@ -117,7 +117,7 @@ const App: React.FC<AppProps> = ({ mode = 'main' }) => {
         if ('cancelIdleCallback' in window) {
           window.cancelIdleCallback(idleCallbackId);
         } else {
-          window.clearTimeout(idleCallbackId);
+          globalThis.clearTimeout(idleCallbackId);
         }
       }
     };

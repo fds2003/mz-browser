@@ -118,12 +118,22 @@ export function useProxyOperations(onComplete?: () => void): UseProxyOperationsR
     }
   };
 
-  // 批量测试代理
+  // 批量测试代理（有界并发，避免串行过慢或瞬间打开过多连接）
   const batchTestProxies = async (proxies: Proxy[]): Promise<void> => {
     if (proxies.length === 0) return;
-    for (const proxy of proxies) {
-      await testProxy(proxy);
-    }
+    const concurrency = Math.min(5, proxies.length);
+    let nextIndex = 0;
+
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < proxies.length) {
+          const current = proxies[nextIndex++];
+          if (current) {
+            await testProxy(current);
+          }
+        }
+      })
+    );
   };
 
   // 测试所有代理（与 batchTestProxies 相同）

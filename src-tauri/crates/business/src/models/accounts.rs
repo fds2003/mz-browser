@@ -227,7 +227,7 @@ pub async fn batch_delete_platform_accounts(
 
 /// 关联环境和账号
 pub async fn insert_environment_account(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     env_uuid: Uuid,
     account_uuid: Uuid,
     sort_order: i32,
@@ -242,7 +242,7 @@ pub async fn insert_environment_account(
     .bind(env_uuid)
     .bind(account_uuid)
     .bind(sort_order)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(())
@@ -302,6 +302,38 @@ pub async fn fetch_environment_accounts(
     .bind(env_uuid)
     .fetch_all(pool)
     .await?;
+
+    Ok(recs)
+}
+
+/// 批量查询多个环境关联的账号
+pub async fn fetch_environment_accounts_by_uuids(
+    pool: &Pool<Db>,
+    env_uuids: &[Uuid],
+) -> Result<Vec<crate::dto::EnvironmentPlatformAccountRowDto>, Error> {
+    if env_uuids.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let statement = format!(
+        r#"
+        SELECT ea.environment_uuid,
+               pa.id, pa.uuid, pa.platform_url, pa.platform_name,
+               pa.account, pa.password, pa.status, pa.remark, pa.usage_count,
+               (SELECT COUNT(*) FROM environment_accounts ea2 WHERE ea2.account_uuid = pa.uuid) AS environments_count,
+               pa.last_used_at, pa.created_at, pa.updated_at, pa.deleted_at
+        FROM platform_accounts pa
+        INNER JOIN environment_accounts ea ON pa.uuid = ea.account_uuid
+        WHERE ea.environment_uuid IN ({}) AND pa.deleted_at IS NULL
+        ORDER BY ea.environment_uuid, ea.sort_order
+        "#,
+        crate::database::placeholders(1, env_uuids.len())
+    );
+    let mut query = sqlx::query_as::<_, crate::dto::EnvironmentPlatformAccountRowDto>(&statement);
+    for env_uuid in env_uuids {
+        query = query.bind(env_uuid);
+    }
+    let recs = query.fetch_all(pool).await?;
 
     Ok(recs)
 }

@@ -497,14 +497,14 @@ pub async fn list_tabs(conn: &mut CdpConnection, origins: &[String]) -> Result<V
     }))
 }
 
-pub async fn snapshot(
+async fn attach_and_verify(
     conn: &mut CdpConnection,
     origins: &[String],
     page_id: &str,
-) -> Result<Value, McpToolError> {
+) -> Result<(PageInfo, String), McpToolError> {
     let pages = authorized_pages(conn, origins).await?;
     let page = pages
-        .iter()
+        .into_iter()
         .find(|p| p.target_id == page_id)
         .ok_or_else(|| McpToolError::forbidden(code::PAGE_NOT_AUTHORIZED))?;
     let attached = conn
@@ -518,30 +518,180 @@ pub async fn snapshot(
     conn.send("Page.enable", json!({}), Some(&session)).await?;
     let tree = conn.send("Page.getFrameTree", json!({}), Some(&session)).await?;
     assert_frames(tree.get("frameTree").unwrap_or(&Value::Null), origins)?;
-    let secrets = secret_backend_ids(conn, &session).await?;
-    let ax = conn
-        .send("Accessibility.getFullAXTree", json!({ "depth": 8 }), Some(&session))
-        .await?;
+    Ok((page, session))
+}
+
+async fn verify_page_unchanged(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page: &PageInfo,
+    session: &str,
+) -> Result<String, McpToolError> {
     let final_info = conn
         .send("Target.getTargetInfo", json!({ "targetId": page.target_id }), None)
         .await?;
-    let tree = conn.send("Page.getFrameTree", json!({}), Some(&session)).await?;
+    let tree = conn.send("Page.getFrameTree", json!({}), Some(session)).await?;
     assert_frames(tree.get("frameTree").unwrap_or(&Value::Null), origins)?;
     let final_url = final_info
         .get("targetInfo")
         .and_then(|t| t.get("url"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if conn.session_changed(&session) || !authorized_url(final_url, origins) || final_url != page.url {
+    if conn.session_changed(session) || !authorized_url(final_url, origins) || final_url != page.url {
         return Err(err(code::PAGE_CHANGED));
     }
+    Ok(final_url.to_string())
+}
+
+pub async fn snapshot(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+) -> Result<Value, McpToolError> {
+    let (page, session) = attach_and_verify(conn, origins, page_id).await?;
+    let secrets = secret_backend_ids(conn, &session).await?;
+    let ax = conn
+        .send("Accessibility.getFullAXTree", json!({ "depth": 8 }), Some(&session))
+        .await?;
+    let final_url = verify_page_unchanged(conn, origins, &page, &session).await?;
     let nodes = ax.get("nodes").and_then(Value::as_array).cloned().unwrap_or_default();
     Ok(json!({
         "pageId": page.target_id,
-        "url": public_url(final_url),
+        "url": public_url(&final_url),
         "nodes": summarize_nodes_with(&nodes, conn.full_access, &secrets),
         "truncated": nodes.len() > MAX_SNAPSHOT_NODES,
     }))
+}
+
+pub async fn screenshot(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    full_page: bool,
+    format: &str,
+) -> Result<Value, McpToolError> {
+    let normalized_format = match format {
+        "jpeg" | "png" => format,
+        _ => return Err(McpToolError::invalid_params("format must be 'jpeg' or 'png'")),
+    };
+    let (page, session) = attach_and_verify(conn, origins, page_id).await?;
+    let _ = conn.send("Page.bringToFront", json!({}), Some(&session)).await;
+    let mut params = json!({
+        "format": normalized_format,
+        "captureBeyondViewport": full_page,
+    });
+    if normalized_format == "jpeg" {
+        params["quality"] = json!(80);
+    }
+    let shot = conn.send("Page.captureScreenshot", params, Some(&session)).await?;
+    let data = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err(code::COMMAND_FAILED))?;
+    let final_url = verify_page_unchanged(conn, origins, &page, &session).await?;
+    Ok(json!({
+        "pageId": page.target_id,
+        "url": public_url(&final_url),
+        "format": normalized_format,
+        "fullPage": full_page,
+        "data": data,
+    }))
+}
+
+pub async fn extract(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    selector: Option<&str>,
+    max_chars: usize,
+) -> Result<Value, McpToolError> {
+    if max_chars == 0 || max_chars > 50_000 {
+        return Err(McpToolError::invalid_params("max_chars must be between 1 and 50000"));
+    }
+    let clean_selector = selector.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(sel) = clean_selector {
+        if sel.len() > 512 {
+            return Err(McpToolError::invalid_params("selector is too long"));
+        }
+    }
+
+    let (page, session) = attach_and_verify(conn, origins, page_id).await?;
+    let sel_literal = serde_json::to_string(&clean_selector).unwrap_or_else(|_| "null".to_string());
+    let expression = format!(
+        r#"(() => {{
+  const sel = {sel_literal};
+  const maxChars = {max_chars};
+  const root = sel ? document.querySelector(sel) : (document.body || document.documentElement);
+  if (!root) return {{ found: false, title: document.title || '', text: '', truncated: false, links: [] }};
+  const raw = (root.innerText || root.textContent || '').replace(/\r\n/g, '\n').trim();
+  const truncated = raw.length > maxChars;
+  const text = truncated ? raw.slice(0, maxChars) : raw;
+  const links = [];
+  const anchors = root.querySelectorAll ? root.querySelectorAll('a[href]') : [];
+  for (const a of anchors) {{
+    if (links.length >= 50) break;
+    const href = a.href || '';
+    if (href.startsWith('http://') || href.startsWith('https://')) {{
+      links.push({{ text: (a.innerText || a.textContent || '').trim().slice(0, 120), href: href.slice(0, 512) }});
+    }}
+  }}
+  return {{ found: true, title: (document.title || '').slice(0, 256), text, truncated, links }};
+}})()"#
+    );
+    let eval = conn
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "returnByValue": true, "awaitPromise": false }),
+            Some(&session),
+        )
+        .await?;
+    if eval.get("exceptionDetails").is_some() {
+        return Err(err(code::COMMAND_FAILED));
+    }
+    let final_url = verify_page_unchanged(conn, origins, &page, &session).await?;
+    let value = eval
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    Ok(json!({
+        "pageId": page.target_id,
+        "url": public_url(&final_url),
+        "found": value.get("found").and_then(Value::as_bool).unwrap_or(false),
+        "title": value.get("title").and_then(Value::as_str).unwrap_or(""),
+        "text": value.get("text").and_then(Value::as_str).unwrap_or(""),
+        "truncated": value.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        "links": value.get("links").cloned().unwrap_or_else(|| json!([])),
+    }))
+}
+
+pub async fn read_screenshot(
+    endpoint: &str,
+    origins: &[String],
+    page_id: &str,
+    full_page: bool,
+    format: &str,
+    full_access: bool,
+) -> Result<Value, McpToolError> {
+    let mut conn = CdpConnection::connect(endpoint).await?.with_full_access(full_access);
+    let result = screenshot(&mut conn, origins, page_id, full_page, format).await;
+    conn.close().await;
+    result
+}
+
+pub async fn read_extract(
+    endpoint: &str,
+    origins: &[String],
+    page_id: &str,
+    selector: Option<&str>,
+    max_chars: usize,
+    full_access: bool,
+) -> Result<Value, McpToolError> {
+    let mut conn = CdpConnection::connect(endpoint).await?.with_full_access(full_access);
+    let result = extract(&mut conn, origins, page_id, selector, max_chars).await;
+    conn.close().await;
+    result
 }
 
 /// Connects, runs `tabs` (when `page_id` is `None`) or `snapshot`, then detaches.
@@ -782,6 +932,56 @@ mod tests {
         let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
         let denied = snapshot(&mut conn, &origins(), "A").await;
         assert!(matches!(denied, Err(McpToolError::Forbidden(m)) if m == code::FRAME_NOT_AUTHORIZED));
+    }
+
+    #[tokio::test]
+    async fn screenshot_validates_format_and_captures_image() {
+        let targets = json!({"targetInfos":[{"targetId":"A","type":"page","title":"ok","url":"https://example.com/"}]});
+        let url = fake_kernel(vec![
+            ("Target.getTargets", targets.clone()),
+            ("Target.attachToTarget", json!({"sessionId":"S"})),
+            ("Page.getFrameTree", json!({"frameTree":{"frame":{"url":"https://example.com/"},"childFrames":[]}})),
+            ("Page.captureScreenshot", json!({"data":"ZmFrZV9pbWFnZQ=="})),
+            ("Target.getTargetInfo", json!({"targetInfo":{"url":"https://example.com/"}})),
+        ])
+        .await;
+        let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
+        let bad = screenshot(&mut conn, &origins(), "A", false, "webp").await;
+        assert!(matches!(bad, Err(McpToolError::InvalidParams(_))));
+
+        let ok = screenshot(&mut conn, &origins(), "A", true, "png").await.unwrap();
+        assert_eq!(ok["pageId"], "A");
+        assert_eq!(ok["format"], "png");
+        assert_eq!(ok["fullPage"], true);
+        assert_eq!(ok["data"], "ZmFrZV9pbWFnZQ==");
+    }
+
+    #[tokio::test]
+    async fn extract_validates_params_and_extracts_content() {
+        let targets = json!({"targetInfos":[{"targetId":"A","type":"page","title":"ok","url":"https://example.com/"}]});
+        let url = fake_kernel(vec![
+            ("Target.getTargets", targets),
+            ("Target.attachToTarget", json!({"sessionId":"S"})),
+            ("Page.getFrameTree", json!({"frameTree":{"frame":{"url":"https://example.com/"},"childFrames":[]}})),
+            ("Runtime.evaluate", json!({"result":{"value":{"found":true,"title":"Hello","text":"Body text","truncated":false,"links":[{"text":"Link","href":"https://example.com/a"}]}}})),
+            ("Target.getTargetInfo", json!({"targetInfo":{"url":"https://example.com/"}})),
+        ])
+        .await;
+        let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
+        assert!(matches!(
+            extract(&mut conn, &origins(), "A", None, 0).await,
+            Err(McpToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            extract(&mut conn, &origins(), "A", None, 60_000).await,
+            Err(McpToolError::InvalidParams(_))
+        ));
+
+        let out = extract(&mut conn, &origins(), "A", Some("main"), 5000).await.unwrap();
+        assert_eq!(out["found"], true);
+        assert_eq!(out["title"], "Hello");
+        assert_eq!(out["text"], "Body text");
+        assert_eq!(out["links"][0]["href"], "https://example.com/a");
     }
 
     #[test]

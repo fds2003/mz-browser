@@ -117,6 +117,13 @@ pub struct RpaTabCloseResult {
     pub target_id: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrimMemoryReport {
+    pub environments_trimmed: usize,
+    pub processes_trimmed: usize,
+    pub reclaimed_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum EnvironmentCommandRequest {
@@ -158,6 +165,9 @@ pub enum EnvironmentCommandRequest {
         env_uuid: String,
     },
     GetAllEnvironmentStatuses,
+    TrimMemory {
+        env_uuid: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,5 +200,8 @@ pub enum EnvironmentCommandResponse {
     },
     AllStatuses {
         statuses: HashMap<String, EnvironmentStatus>,
+    },
+    MemoryTrimmed {
+        report: TrimMemoryReport,
     },
 }

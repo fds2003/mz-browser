@@ -1,29 +1,7 @@
+use super::dir_size::calculate_directory_sizes;
 use crate::core::error::Result;
 use serde::Serialize;
-use std::fs;
-use std::path::Path;
-
-/// 递归计算目录大小（字节）
-fn dir_size(path: &Path) -> u64 {
-    if !path.exists() || !path.is_dir() {
-        return 0;
-    }
-    fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .map(|e| {
-                    let p = e.path();
-                    if p.is_dir() {
-                        dir_size(&p)
-                    } else {
-                        fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
-                    }
-                })
-                .sum()
-        })
-        .unwrap_or(0)
-}
+use std::path::PathBuf;
 
 /// 存储默认路径配置
 #[derive(Debug, Serialize)]
@@ -63,7 +41,8 @@ impl StorageService {
 
     /// 批量统计目录大小
     pub fn get_directory_sizes(paths: Vec<String>) -> Result<GetDirectorySizesResponse> {
-        let sizes = paths.iter().map(|p| dir_size(Path::new(p))).collect();
+        let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let sizes = calculate_directory_sizes(&path_bufs);
 
         Ok(GetDirectorySizesResponse { sizes })
     }

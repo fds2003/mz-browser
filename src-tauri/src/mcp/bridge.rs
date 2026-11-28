@@ -579,6 +579,20 @@ impl LocalApiBridge {
         Ok(())
     }
 
+    pub async fn get_environment_accounts(
+        &self,
+        env_uuid: &str,
+    ) -> Result<Vec<business::dto::PlatformAccountDto>, McpToolError> {
+        let uuid = uuid::Uuid::parse_str(env_uuid)
+            .map_err(|_| McpToolError::invalid_params("Invalid env_uuid"))?;
+        let app = get_app_handle()
+            .map_err(|_| McpToolError::invalid_params("Application is not ready"))?;
+        let ctx = tauri::Manager::state::<business::svc_ctx::SvcCtx>(&app);
+        business::services::accounts::get_environment_accounts_service(&ctx, uuid)
+            .await
+            .map_err(McpToolError::upstream)
+    }
+
     /// Runs a business route and returns its raw JSON (used by the RPA tools).
     pub async fn dispatch_value(
         &self,

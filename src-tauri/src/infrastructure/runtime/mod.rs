@@ -12,7 +12,7 @@ pub use api::{
     HandshakeRequest, HandshakeResponse, InitializeContextRequest, RpaTabCloseResult, RpaTabInfo,
     RpaTabSelection, RpaTabsSnapshot, RunningEnvironment, RuntimeContextInput,
     RuntimeEventEnvelope, RuntimePhase, RuntimeStateSnapshot, StateResponse, SyncCommandRequest,
-    SyncCommandResponse, SyncResponse, UserInfo, WindowBoundsRequest,
+    SyncCommandResponse, SyncResponse, TrimMemoryReport, UserInfo, WindowBoundsRequest,
 };
 pub use error::{ErrorCode, Result, RuntimeIpcError};
 pub use message::{Message, MessageType, PROTOCOL_VERSION, decode_payload, encode_payload};

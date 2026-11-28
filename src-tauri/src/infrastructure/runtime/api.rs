@@ -312,6 +312,17 @@ pub enum EnvironmentCommandRequest {
         env_uuid: String,
     },
     GetAllEnvironmentStatuses,
+    TrimMemory {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env_uuid: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrimMemoryReport {
+    pub environments_trimmed: usize,
+    pub processes_trimmed: usize,
+    pub reclaimed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +355,9 @@ pub enum EnvironmentCommandResponse {
     },
     AllStatuses {
         statuses: HashMap<String, EnvironmentStatus>,
+    },
+    MemoryTrimmed {
+        report: TrimMemoryReport,
     },
 }
 

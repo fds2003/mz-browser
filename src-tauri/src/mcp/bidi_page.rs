@@ -391,6 +391,134 @@ pub async fn read(endpoint: &str, origins: &[String], page_id: Option<&str>, ful
     result
 }
 
+pub async fn read_screenshot(
+    endpoint: &str,
+    origins: &[String],
+    page_id: &str,
+    full_page: bool,
+    format: &str,
+    full_access: bool,
+) -> Result<Value, McpToolError> {
+    let normalized_format = match format {
+        "jpeg" | "png" => format,
+        _ => return Err(invalid("format must be 'jpeg' or 'png'")),
+    };
+    let mut page = BidiPage::connect(endpoint, full_access).await?;
+    let result = async {
+        let context = authorized_page(&mut page, origins, page_id).await?;
+        let mime = if normalized_format == "png" { "image/png" } else { "image/jpeg" };
+        let mut params = json!({
+            "context": context.id,
+            "origin": if full_page { "document" } else { "viewport" },
+            "format": { "type": mime }
+        });
+        if normalized_format == "jpeg" {
+            params["format"]["quality"] = json!(0.8);
+        }
+        let shot = page.send("browsingContext.captureScreenshot", params).await?;
+        let data = shot
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| upstream(code::COMMAND_FAILED))?;
+        Ok(json!({
+            "pageId": context.id,
+            "url": public_url(&context.url),
+            "format": normalized_format,
+            "fullPage": full_page,
+            "data": data,
+        }))
+    }
+    .await;
+    page.close().await;
+    result
+}
+
+pub async fn read_extract(
+    endpoint: &str,
+    origins: &[String],
+    page_id: &str,
+    selector: Option<&str>,
+    max_chars: usize,
+    full_access: bool,
+) -> Result<Value, McpToolError> {
+    if max_chars == 0 || max_chars > 50_000 {
+        return Err(invalid("max_chars must be between 1 and 50000"));
+    }
+    let clean_selector = selector.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(sel) = clean_selector {
+        if sel.len() > 512 {
+            return Err(invalid("selector is too long"));
+        }
+    }
+    let mut page = BidiPage::connect(endpoint, full_access).await?;
+    let result = async {
+        let context = authorized_page(&mut page, origins, page_id).await?;
+        let sel_literal = serde_json::to_string(&clean_selector).unwrap_or_else(|_| "null".to_string());
+        let fn_decl = format!(
+            r#"function () {{
+  const sel = {sel_literal};
+  const maxChars = {max_chars};
+  const root = sel ? document.querySelector(sel) : (document.body || document.documentElement);
+  if (!root) return {{ found: false, title: document.title || '', text: '', truncated: false, links: [] }};
+  const raw = (root.innerText || root.textContent || '').replace(/\r\n/g, '\n').trim();
+  const truncated = raw.length > maxChars;
+  const text = truncated ? raw.slice(0, maxChars) : raw;
+  const links = [];
+  const anchors = root.querySelectorAll ? root.querySelectorAll('a[href]') : [];
+  for (const a of anchors) {{
+    if (links.length >= 50) break;
+    const href = a.href || '';
+    if (href.startsWith('http://') || href.startsWith('https://')) {{
+      links.push({{ text: (a.innerText || a.textContent || '').trim().slice(0, 120), href: href.slice(0, 512) }});
+    }}
+  }}
+  return {{ found: true, title: (document.title || '').slice(0, 256), text, truncated, links }};
+}}"#
+        );
+        let value = page.call(&context.id, &fn_decl, vec![]).await?;
+        Ok(json!({
+            "pageId": context.id,
+            "url": public_url(&context.url),
+            "found": value.get("value").and_then(|v| v.get("found")).and_then(Value::as_bool).unwrap_or(false),
+            "title": value.get("value").and_then(|v| v.get("title")).and_then(Value::as_str).unwrap_or(""),
+            "text": value.get("value").and_then(|v| v.get("text")).and_then(Value::as_str).unwrap_or(""),
+            "truncated": value.get("value").and_then(|v| v.get("truncated")).and_then(Value::as_bool).unwrap_or(false),
+            "links": value.get("value").and_then(|v| v.get("links")).cloned().unwrap_or_else(|| json!([])),
+        }))
+    }
+    .await;
+    page.close().await;
+    result
+}
+
+pub async fn scroll(
+    page: &mut BidiPage,
+    origins: &[String],
+    page_id: &str,
+    direction: &str,
+    amount: i64,
+) -> Result<Value, McpToolError> {
+    if !matches!(direction, "down" | "up" | "top" | "bottom") {
+        return Err(invalid("direction must be 'down', 'up', 'top', or 'bottom'"));
+    }
+    if !(1..=10_000).contains(&amount) {
+        return Err(invalid("amount must be between 1 and 10000"));
+    }
+    let context = authorized_page(page, origins, page_id).await?;
+    let fn_decl = match direction {
+        "down" => format!("function () {{ window.scrollBy(0, {amount}); }}"),
+        "up" => format!("function () {{ window.scrollBy(0, -{amount}); }}"),
+        "top" => "function () { window.scrollTo(0, 0); }".to_string(),
+        "bottom" => "function () { window.scrollTo(0, Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0)); }".to_string(),
+        _ => unreachable!(),
+    };
+    page.call(&context.id, &fn_decl, vec![]).await?;
+    let mut state = current_state(page, origins, &context.id).await?;
+    state["direction"] = json!(direction);
+    Ok(state)
+}
+
 async fn current_state(page: &mut BidiPage, origins: &[String], page_id: &str) -> Result<Value, McpToolError> {
     let url = top_contexts(page)
         .await?

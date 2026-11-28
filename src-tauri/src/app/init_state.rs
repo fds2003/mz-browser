@@ -42,13 +42,17 @@ fn get_app_init_state() -> &'static Arc<RwLock<AppInitState>> {
 
 /// 读取 应用初始化状态
 pub fn read_app_init_state() -> AppInitState {
-    let app_init_state = get_app_init_state().read().unwrap();
+    let app_init_state = get_app_init_state()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     app_init_state.clone()
 }
 
 /// 更新应用初始化状态
 pub fn update_app_init_state(app_init_next_state: AppInitState) -> Result<(), ()> {
-    let mut app_init_state = get_app_init_state().write().unwrap();
+    let mut app_init_state = get_app_init_state()
+        .write()
+        .map_err(|_| ())?;
     *app_init_state = app_init_next_state;
 
     Ok(())

@@ -11,20 +11,6 @@ use super::keys;
 
 static STORE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
-/// 从 store 的 storage 对象中取字符串子键，空或不存在则返回 None
-pub(crate) fn get_storage_string(_app: &tauri::AppHandle, sub_key: &str) -> Option<String> {
-    let root = read_store_root().ok()?;
-    let storage = root.get(keys::STORAGE)?;
-    let obj = storage.as_object()?;
-    let s = obj.get(sub_key)?.as_str()?;
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
 /// 日志目录路径：store 中 `storage.logsPath` 非空则用该路径，否则使用统一路径层默认值
 pub fn get_logs_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
     crate::core::paths::PathManager::get_logs_dir(app).map_err(|e| e.to_string())
@@ -116,11 +102,6 @@ fn read_store_root_without_lock() -> Result<Map<String, Value>, String> {
 
     serde_json::from_str::<Map<String, Value>>(&content)
         .map_err(|e| format!("store 文件格式无效: {}", e))
-}
-
-fn write_store_root(root: &Map<String, Value>) -> Result<(), String> {
-    let _guard = STORE_LOCK.lock().map_err(|_| "store lock poisoned".to_string())?;
-    write_store_root_without_lock(root)
 }
 
 fn write_store_root_without_lock(root: &Map<String, Value>) -> Result<(), String> {

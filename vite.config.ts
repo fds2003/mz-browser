@@ -46,6 +46,16 @@ export default defineConfig({
         main: path.resolve(__dirname, 'index.html'),
         syncer: path.resolve(__dirname, 'syncer.html'),
       },
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return;
+          if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
+          if (id.includes('@radix-ui') || id.includes('radix-ui')) return 'vendor-radix';
+          if (id.includes('lucide-react') || id.includes('react-icons')) return 'vendor-icons';
+          if (id.includes('motion') || id.includes('framer-motion')) return 'vendor-motion';
+          if (id.includes('i18next')) return 'vendor-i18n';
+        },
+      },
     },
   },
 });

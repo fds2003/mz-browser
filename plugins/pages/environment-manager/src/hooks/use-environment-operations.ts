@@ -275,6 +275,7 @@ export function useEnvironmentOperations(onComplete?: () => void): UseEnvironmen
   };
 
   const removeTagOp = async (environmentId: string, tagId?: string): Promise<Environment[]> => {
+    if (!tagId) return [];
     await removeTag({ uuid: environmentId, tag_uuid: tagId });
     onComplete?.();
     return [];

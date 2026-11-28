@@ -334,6 +334,24 @@ pub async fn get_all_environment_statuses() -> Result<HashMap<String, Environmen
     }
 }
 
+pub async fn trim_environment_memory(
+    env_uuid: Option<String>,
+) -> Result<crate::infrastructure::runtime::TrimMemoryReport> {
+    if !crate::app::local_session::is_ready() {
+        return Ok(Default::default());
+    }
+
+    let response = AppContext::get()
+        .mz_runtime_manager
+        .send_environment_command(EnvironmentCommandRequest::TrimMemory { env_uuid })
+        .await?;
+
+    match response {
+        EnvironmentCommandResponse::MemoryTrimmed { report } => Ok(report),
+        other => Err(format!("mz-runtime 返回了非预期响应: {:?}", other).into()),
+    }
+}
+
 pub async fn set_window_bounds(
     env_uuid: String,
     x: i32,

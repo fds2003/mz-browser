@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
 import { ChevronDown, X, Monitor } from 'lucide-react';
@@ -249,6 +250,13 @@ export function EnvironmentTable({
     },
   ];
 
+  const handleEditEnvironment = useCallback(
+    (env: Environment) => {
+      navigate(`/create-window?edit=${env.uuid}`);
+    },
+    [navigate]
+  );
+
   // 处理选择变化
   const handleSelectionChange = (newSelectedIds: Set<string>) => {
     // 同步到 selectionStore
@@ -286,13 +294,9 @@ export function EnvironmentTable({
           index={startIndex + rowIndex + 1}
           isSelected={isSelected}
           onSelect={(_id, selected) => onSelect(selected)}
-          onEdit={(env) => {
-            // 跳转到创建环境页面，传递编辑参数
-            navigate(`/create-window?edit=${env.uuid}`);
-          }}
+          onEdit={handleEditEnvironment}
           availableTags={availableTags}
           onComplete={onComplete}
-          viewType={filtersStore.viewType}
         />
       )}
     />

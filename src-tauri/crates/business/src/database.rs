@@ -28,7 +28,10 @@ pub async fn connect(config: &DatabaseConfig) -> anyhow::Result<DbPool> {
         .create_if_missing(true)
         .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal);
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_millis(5000))
+        .pragma("cache_size", "-16000")
+        .pragma("temp_store", "MEMORY");
 
     let pool = SqlitePoolOptions::new()
         .max_lifetime(std::time::Duration::from_secs(config.max_lifetime))
@@ -99,6 +102,17 @@ mod tests {
             .expect("data should be readable");
         assert_eq!(value, "ok");
         assert_eq!(placeholders(3, 3), "$3, $4, $5");
+
+        let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&pool)
+            .await
+            .expect("busy_timeout should be readable");
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&pool)
+            .await
+            .expect("temp_store should be readable");
+        assert_eq!(busy_timeout, 5000);
+        assert_eq!(temp_store, 2);
     }
 
     #[tokio::test]

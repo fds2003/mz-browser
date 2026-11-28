@@ -239,8 +239,8 @@ impl IpDetector {
 
     /// 从 JSON 对象中获取字符串字段（支持嵌套路径，如 "location.city"）
     fn get_string_field(&self, obj: &serde_json::Map<String, Value>, path: &str) -> Option<String> {
-        let parts: Vec<&str> = path.split('.').collect();
-        let mut current: &Value = &Value::Object(obj.clone());
+        let mut parts = path.split('.');
+        let mut current = obj.get(parts.next()?)?;
 
         for part in parts {
             current = current.get(part)?;

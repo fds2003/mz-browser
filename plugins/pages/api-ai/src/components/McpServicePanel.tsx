@@ -1,7 +1,10 @@
 import { useMemo, useState } from 'react';
-import { ExternalLink, Zap } from 'lucide-react';
+import { Check, Copy, ExternalLink, Sparkles, Zap } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { getMcpAccessToken } from '../api';
 import type { McpConfigSnapshot, UpdateMcpConfigRequest } from '../types';
 import { ApiServiceSkeleton } from './api-service-skeleton';
 import { McpAccessSettings } from './McpAccessSettings';
@@ -51,8 +54,102 @@ export function McpServicePanel({
       ) : null}
 
       {config ? (
+        <AiQuickConnect config={config} />
+      ) : null}
+
+      {config ? (
         <HttpExamples config={config} />
       ) : null}
+    </div>
+  );
+}
+
+function AiQuickConnect({ config }: { config: McpConfigSnapshot }) {
+  const [copiedKind, setCopiedKind] = useState<'json' | 'prompt' | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const copyConfig = async (kind: 'json' | 'prompt') => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const token = await getMcpAccessToken();
+      const text =
+        kind === 'json'
+          ? JSON.stringify(
+              {
+                name: 'mz-browser',
+                endpoint: config.endpoint,
+                tools_list_url: `${config.endpoint}/tools`,
+                tool_call_url_template: `${config.endpoint}/tools/{tool_name}`,
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'application/json',
+                },
+                enabled_tiers: {
+                  page_tools: config.pageToolsEnabled,
+                  act_tools: config.actToolsEnabled,
+                  full_page_access: config.fullPageAccessEnabled,
+                  manage_tools: config.manageToolsEnabled,
+                },
+              },
+              null,
+              2
+            )
+          : [
+              '你可以通过 MZ-Browser 本机 HTTP 接口控制指纹浏览器：',
+              `- 接口根地址：${config.endpoint}`,
+              `- 鉴权请求头：Authorization: Bearer ${token}`,
+              `- 1) 先调用 GET ${config.endpoint}/tools 获取当前权限下可用工具与说明`,
+              `- 2) 调用 POST ${config.endpoint}/tools/{tool_name} 执行工具（JSON 请求体）`,
+              '- 常用页面工具：mz_browser_tabs / mz_browser_snapshot / mz_browser_extract / mz_browser_screenshot / mz_browser_click / mz_browser_type / mz_browser_scroll / mz_browser_fill_bound_account（自动填入环境已绑定的平台账号密码，不暴露明文）',
+            ].join('\n');
+
+      await navigator.clipboard.writeText(text);
+      setCopiedKind(kind);
+      toast.success(kind === 'json' ? '已复制 AI 接入配置 JSON（含令牌）' : '已复制 AI 系统提示词（含令牌）');
+      window.setTimeout(() => setCopiedKind((cur) => (cur === kind ? null : cur)), 2000);
+    } catch (error) {
+      toast.error(`复制失败: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-card p-4 shadow-xs">
+      <div className="flex items-center gap-3 min-w-0">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+          <Sparkles className="h-4 w-4" />
+        </div>
+        <div className="min-w-0">
+          <h4 className="text-sm font-semibold text-foreground">AI 一键接入</h4>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            一键复制包含本地地址与 Bearer 令牌的连接配置或提示词，直接粘贴给外部 AI Agent / 工作流使用
+          </p>
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void copyConfig('json')}
+        >
+          {copiedKind === 'json' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          一键复制 JSON 配置
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void copyConfig('prompt')}
+        >
+          {copiedKind === 'prompt' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          复制 AI 接入提示词
+        </Button>
+      </div>
     </div>
   );
 }

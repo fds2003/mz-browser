@@ -3,6 +3,7 @@
 //! 提供构建配置了代理的 HTTP 客户端功能
 
 use reqwest::{Client, Proxy};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use super::types::ProxyConfig;
@@ -33,15 +34,40 @@ pub fn build_proxy_client(
         .map_err(|e| format!("构建 HTTP 客户端失败: {}", e))
 }
 
-/// 构建无代理的 HTTP 客户端（用于对比测试）
+/// 构建无代理的 HTTP 客户端（用于对比测试；默认超时复用全局实例以节省 TLS 与连接池初始化开销）
 pub fn build_direct_client(timeout_secs: Option<u64>) -> Result<Client, String> {
-    let timeout = Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
+    static DEFAULT_DIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
+    static TEN_SEC_DIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
 
-    Client::builder()
-        .no_proxy()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| format!("构建 HTTP 客户端失败: {}", e))
+    match timeout_secs {
+        None => {
+            if let Some(client) = DEFAULT_DIRECT_CLIENT.get() {
+                return Ok(client.clone());
+            }
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+                .build()
+                .map_err(|e| format!("构建 HTTP 客户端失败: {}", e))?;
+            Ok(DEFAULT_DIRECT_CLIENT.get_or_init(|| client).clone())
+        }
+        Some(10) => {
+            if let Some(client) = TEN_SEC_DIRECT_CLIENT.get() {
+                return Ok(client.clone());
+            }
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|e| format!("构建 HTTP 客户端失败: {}", e))?;
+            Ok(TEN_SEC_DIRECT_CLIENT.get_or_init(|| client).clone())
+        }
+        Some(secs) => Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(secs))
+            .build()
+            .map_err(|e| format!("构建 HTTP 客户端失败: {}", e)),
+    }
 }
 
 #[cfg(test)]

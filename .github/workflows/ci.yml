@@ -9,7 +9,10 @@ on:
       - "src-tauri/**"
       - "plugins/**"
       - "automation/**"
+      - "tsconfig.json"
+      - "tsconfig.app.json"
       - "tsconfig.regression.json"
+      - "eslint.config.js"
       - "index.html"
       - "vite.config.ts"
       - "build.cjs"
@@ -24,7 +27,10 @@ on:
       - "src-tauri/**"
       - "plugins/**"
       - "automation/**"
+      - "tsconfig.json"
+      - "tsconfig.app.json"
       - "tsconfig.regression.json"
+      - "eslint.config.js"
       - "index.html"
       - "vite.config.ts"
       - "build.cjs"
@@ -54,8 +60,19 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Generate plugin imports
+        run: pnpm generate-imports
+
+      - name: Full TypeScript check
+        continue-on-error: true
+        run: pnpm typecheck
+
       - name: Regression typecheck
         run: pnpm typecheck:regression
+
+      - name: Frontend lint
+        continue-on-error: true
+        run: pnpm lint
 
       - name: Frontend unit tests
         run: pnpm test
@@ -65,10 +82,21 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust formatting check
+        working-directory: src-tauri
+        run: cargo fmt -- --check
 
       - name: Rust check
         working-directory: src-tauri
-        run: cargo check --locked
+        run: cargo check --workspace --locked
+
+      - name: Rust clippy check
+        continue-on-error: true
+        working-directory: src-tauri
+        run: cargo clippy --workspace --locked
 
       - name: Rust unit and MCP transport tests
         working-directory: src-tauri

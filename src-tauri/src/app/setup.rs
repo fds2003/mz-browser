@@ -1,4 +1,6 @@
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
+#[cfg(feature = "production")]
+use tauri::Emitter;
 #[cfg(desktop)]
 use tauri_plugin_autostart::MacosLauncher;
 
@@ -26,7 +28,9 @@ pub fn register_plugins(app_handle: &AppHandle) {
                 // 如果程序启动期间得到深度链接参数，则将事件传递并传递打开的链接给前端。
                 if let Some(arg_1) = argv.get(1) {
                     if arg_1.contains("://") {
-                        main_window.emit("deep-link-open", arg_1).unwrap();
+                        if let Err(error) = main_window.emit("deep-link-open", arg_1) {
+                            log::warn!("failed to emit deep-link-open event: {error}");
+                        }
                     }
 
                     return;

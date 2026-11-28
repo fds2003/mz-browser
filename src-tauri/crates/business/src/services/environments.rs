@@ -89,6 +89,21 @@ pub(crate) async fn create_environment_with(
         true,
     )
     .await?;
+    let mut tx = svc_ctx.db.begin().await.map_err(|e| e.to_string())?;
+    let env_uuid =
+        create_environment_with_tx(&mut tx, &selected_kernel, payload, uuid, keep_full_version)
+            .await?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(env_uuid)
+}
+
+async fn create_environment_with_tx(
+    tx: &mut sqlx::Transaction<'_, crate::database::Db>,
+    selected_kernel: &crate::services::browser_kernels::BrowserKernelVersion,
+    payload: &CreateEnvironmentRequest,
+    uuid: Option<Uuid>,
+    keep_full_version: bool,
+) -> Result<Uuid, String> {
     // 新环境总是自己挑一个 Client Hints 版本号：从模板或别的环境带过来的不沿用，免得多个环境撞同一个。
     // 恢复备份时保留原来的（换了主版本时 window_info_with_kernel_id 仍会重新挑）
     let mut requested_window_info = payload.config.window_info.clone();
@@ -97,7 +112,7 @@ pub(crate) async fn create_environment_with(
             object.remove(crate::services::chrome_releases::FULL_VERSION_KEY);
         }
     }
-    let window_info = window_info_with_kernel_id(&requested_window_info, &selected_kernel);
+    let window_info = window_info_with_kernel_id(&requested_window_info, selected_kernel);
 
     // 提取系统信息
     let system_info = payload
@@ -110,7 +125,7 @@ pub(crate) async fn create_environment_with(
 
     // 创建环境
     let env_uuid = models::insert_environment(
-        &svc_ctx.db,
+        &mut **tx,
         uuid,
         &payload.name,
         payload.description.as_deref(),
@@ -124,7 +139,7 @@ pub(crate) async fn create_environment_with(
 
     // 创建环境配置
     models::upsert_environment_config(
-        &svc_ctx.db,
+        &mut **tx,
         env_uuid,
         &window_info,
         &payload.config.basic_settings,
@@ -136,33 +151,36 @@ pub(crate) async fn create_environment_with(
     .await
     .map_err(|e| e.to_string())?;
 
-    crate::services::browser_kernels::bind_environment_kernel(
-        &svc_ctx.db,
+    crate::services::browser_kernels::bind_environment_kernel_in(
+        &mut **tx,
         env_uuid,
         &selected_kernel.kernel_id,
     )
     .await?;
 
-    replace_environment_urls(svc_ctx, env_uuid, payload.urls.as_deref()).await?;
-    replace_environment_cookies(svc_ctx, env_uuid, payload.cookies.as_deref()).await?;
+    replace_environment_urls(&mut **tx, env_uuid, payload.urls.as_deref()).await?;
+    replace_environment_cookies(&mut **tx, env_uuid, payload.cookies.as_deref()).await?;
 
     // 分配标签
     if let Some(tag_uuids) = &payload.tag_uuids {
         for tag_uuid in tag_uuids {
-            let _ = models::insert_environment_tag(&svc_ctx.db, env_uuid, *tag_uuid).await;
+            models::insert_environment_tag(&mut **tx, env_uuid, *tag_uuid)
+                .await
+                .map_err(|e| format!("关联标签失败: {}", e))?;
         }
     }
 
     // 关联账号
     if let Some(account_uuids) = &payload.account_uuids {
         for (idx, account_uuid) in account_uuids.iter().enumerate() {
-            let _ = models::accounts::insert_environment_account(
-                &svc_ctx.db,
+            models::accounts::insert_environment_account(
+                &mut **tx,
                 env_uuid,
                 *account_uuid,
                 idx as i32,
             )
-            .await;
+            .await
+            .map_err(|e| format!("关联账号失败: {}", e))?;
         }
     }
 
@@ -444,7 +462,7 @@ fn group_cookie_rows(cookie_rows: Vec<EnvironmentCookieDto>) -> Vec<EnvironmentC
 }
 
 async fn replace_environment_urls(
-    svc_ctx: &SvcCtx,
+    conn: &mut sqlx::SqliteConnection,
     env_uuid: Uuid,
     urls: Option<&[UrlInput]>,
 ) -> Result<(), String> {
@@ -452,7 +470,7 @@ async fn replace_environment_urls(
         return Ok(());
     };
 
-    models::clear_environment_urls(&svc_ctx.db, env_uuid)
+    models::clear_environment_urls(&mut *conn, env_uuid)
         .await
         .map_err(|e| format!("清空 URLs 失败: {}", e))?;
 
@@ -463,7 +481,7 @@ async fn replace_environment_urls(
         }
 
         models::insert_environment_url(
-            &svc_ctx.db,
+            &mut *conn,
             env_uuid,
             url,
             item.title.as_deref(),
@@ -477,7 +495,7 @@ async fn replace_environment_urls(
 }
 
 async fn replace_environment_cookies(
-    svc_ctx: &SvcCtx,
+    conn: &mut sqlx::SqliteConnection,
     env_uuid: Uuid,
     cookie_groups: Option<&[CookieGroupInput]>,
 ) -> Result<(), String> {
@@ -485,7 +503,7 @@ async fn replace_environment_cookies(
         return Ok(());
     };
 
-    models::clear_environment_cookies(&svc_ctx.db, env_uuid)
+    models::clear_environment_cookies(&mut *conn, env_uuid)
         .await
         .map_err(|e| format!("清空 Cookies 失败: {}", e))?;
 
@@ -499,7 +517,7 @@ async fn replace_environment_cookies(
         return Ok(());
     }
 
-    models::batch_insert_environment_cookies(&svc_ctx.db, env_uuid, &parsed_cookies)
+    models::batch_insert_environment_cookies_in(conn, env_uuid, &parsed_cookies)
         .await
         .map_err(|e| format!("保存 Cookies 失败: {}", e))?;
 
@@ -517,6 +535,11 @@ pub async fn get_environments_service(
     let status = payload.filters.as_ref().and_then(|f| f.status.as_deref());
     let keyword = payload.filters.as_ref().and_then(|f| f.keyword.as_deref());
     let tag_uuids = payload.filters.as_ref().and_then(|f| f.tag_uuids.as_deref());
+    let uuids = payload.filters.as_ref().and_then(|f| f.uuids.as_deref());
+
+    if matches!(uuids, Some([])) {
+        return Ok((Vec::new(), 0));
+    }
 
     // 2. 查询环境总数（用于分页）
     let total_count = models::fetch_environments_count(
@@ -525,6 +548,7 @@ pub async fn get_environments_service(
         status,
         keyword,
         tag_uuids,
+        uuids,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -536,6 +560,7 @@ pub async fn get_environments_service(
         status,
         keyword,
         tag_uuids,
+        uuids,
         offset,
         payload.pagination.page_size,
     )
@@ -616,27 +641,20 @@ pub async fn get_environments_service(
         }
     }
 
-    let mut cookies_map: HashMap<Uuid, Vec<EnvironmentCookieGroupDto>> = HashMap::new();
+    // 列表页不展示或使用 Cookie 明文，跳过批量查询与 DPAPI 解密（详情/启动/导出仍走独立查询）
+
+    // 批量查询账号（消除 N+1 查询）
+    let mut accounts_map: HashMap<Uuid, Vec<PlatformAccountDto>> = HashMap::new();
     if !env_uuids.is_empty() {
-        let cookie_rows = models::fetch_environment_cookies_by_uuids(&svc_ctx.db, &env_uuids)
+        let account_rows = models::accounts::fetch_environment_accounts_by_uuids(&svc_ctx.db, &env_uuids)
             .await
             .map_err(|e| e.to_string())?;
-        let mut grouped_rows: HashMap<Uuid, Vec<EnvironmentCookieDto>> = HashMap::new();
-        for cookie in cookie_rows {
-            grouped_rows.entry(cookie.environment_uuid).or_default().push(cookie);
+        for row in account_rows {
+            accounts_map
+                .entry(row.environment_uuid)
+                .or_default()
+                .push(row.account);
         }
-        for (environment_uuid, rows) in grouped_rows {
-            cookies_map.insert(environment_uuid, group_cookie_rows(rows));
-        }
-    }
-
-    // 批量查询账号
-    let mut accounts_map: HashMap<Uuid, Vec<PlatformAccountDto>> = HashMap::new();
-    for env_uuid in &env_uuids {
-        let accounts = accounts::get_environment_accounts_service(&svc_ctx, *env_uuid)
-            .await
-            .unwrap_or_default();
-        accounts_map.insert(*env_uuid, accounts);
     }
 
     // 11. 组装完整数据（使用与环境详情一致的数据结构）
@@ -694,7 +712,7 @@ pub async fn get_environments_service(
             crate::entitys::EnvironmentDetailResponse {
                 environment,
                 config: configs_map.remove(&row.uuid), // 返回配置信息，用于传递给指纹浏览器内核
-                cookies: cookies_map.remove(&row.uuid).unwrap_or_default(),
+                cookies: Vec::new(),
                 urls: urls_map.remove(&row.uuid).unwrap_or_default(),
                 tags: tags_map.remove(&row.uuid).unwrap_or_default(),
                 accounts: accounts_map.remove(&row.uuid).unwrap_or_default(),
@@ -845,18 +863,8 @@ pub async fn update_environment_service(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "环境不存在".to_string())?;
 
-    models::update_environment(
-        &svc_ctx.db,
-        payload.uuid,
-        payload.name.as_deref(),
-        payload.description.as_deref(),
-        payload.group_uuid,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-
-    // 更新配置
-    if let Some(config) = &payload.config {
+    // 在开启写事务之前完成所有只读查询，避免连接池单连接时死锁并缩短写锁持有时间
+    let resolved_config = if let Some(config) = &payload.config {
         let selected_kernel = if config
             .window_info
             .get("kernel_id")
@@ -886,8 +894,27 @@ pub async fn update_environment_service(
         let mut requested_window_info = config.window_info.clone();
         carry_over_full_version(&svc_ctx.db, payload.uuid, &mut requested_window_info).await;
         let window_info = window_info_with_kernel_id(&requested_window_info, &selected_kernel);
+        Some((config, selected_kernel, window_info))
+    } else {
+        None
+    };
+
+    let mut tx = svc_ctx.db.begin().await.map_err(|e| e.to_string())?;
+
+    models::update_environment(
+        &mut *tx,
+        payload.uuid,
+        payload.name.as_deref(),
+        payload.description.as_deref(),
+        payload.group_uuid,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // 更新配置
+    if let Some((config, selected_kernel, window_info)) = resolved_config {
         models::upsert_environment_config(
-            &svc_ctx.db,
+            &mut *tx,
             payload.uuid,
             &window_info,
             &config.basic_settings,
@@ -898,14 +925,14 @@ pub async fn update_environment_service(
         )
         .await
         .map_err(|e| e.to_string())?;
-        crate::services::browser_kernels::bind_environment_kernel(
-            &svc_ctx.db,
+        crate::services::browser_kernels::bind_environment_kernel_in(
+            &mut *tx,
             payload.uuid,
             &selected_kernel.kernel_id,
         )
         .await?;
         models::update_environment_kernel_info(
-            &svc_ctx.db,
+            &mut *tx,
             payload.uuid,
             &selected_kernel.resource_name,
         )
@@ -913,8 +940,10 @@ pub async fn update_environment_service(
         .map_err(|error| error.to_string())?;
     }
 
-    replace_environment_urls(svc_ctx, payload.uuid, payload.urls.as_deref()).await?;
-    replace_environment_cookies(svc_ctx, payload.uuid, payload.cookies.as_deref()).await?;
+    replace_environment_urls(&mut *tx, payload.uuid, payload.urls.as_deref()).await?;
+    replace_environment_cookies(&mut *tx, payload.uuid, payload.cookies.as_deref()).await?;
+
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -1383,15 +1412,30 @@ pub async fn batch_create_environments_service(
     svc_ctx: &SvcCtx,
     payload: &BatchCreateEnvironmentRequest,
 ) -> Result<Vec<Uuid>, String> {
-    let mut created_uuids = Vec::new();
-
+    let mut prepared = Vec::with_capacity(payload.environments.len());
     for env_request in &payload.environments {
-        let env_uuid = create_environment_service(svc_ctx, env_request)
+        let selected_kernel = crate::services::browser_kernels::resolve_requested_kernel(
+            &svc_ctx.db,
+            &env_request.config.window_info,
+            true,
+        )
+        .await
+        .map_err(|e| format!("创建环境 '{}' 失败: {}", env_request.name, e))?;
+        prepared.push((env_request, selected_kernel));
+    }
+
+    let mut tx = svc_ctx.db.begin().await.map_err(|e| e.to_string())?;
+    let mut created_uuids = Vec::with_capacity(prepared.len());
+
+    for (env_request, selected_kernel) in prepared {
+        let env_uuid = create_environment_with_tx(&mut tx, &selected_kernel, env_request, None, false)
             .await
             .map_err(|e| format!("创建环境 '{}' 失败: {}", env_request.name, e))?;
 
         created_uuids.push(env_uuid);
     }
+
+    tx.commit().await.map_err(|e| e.to_string())?;
 
     Ok(created_uuids)
 }
@@ -1450,5 +1494,62 @@ mod full_version_tests {
             update_environment_service(&ctx, &update).await.unwrap();
             assert_eq!(stored_version(&ctx, uuid).await.as_deref(), Some(created.as_str()));
         }
+    }
+
+    #[tokio::test]
+    async fn create_environment_rolls_back_when_cookie_is_invalid() {
+        let ctx = test_ctx().await;
+        let request: CreateEnvironmentRequest = serde_json::from_value(serde_json::json!({
+            "name": "rollback-create",
+            "config": config(serde_json::json!({ "name": "rollback-create", "system": "Windows", "kernel": "Chrome 156" })),
+            "urls": [{ "url": "https://example.com" }],
+            "cookies": [{ "site": "https://example.com", "cookie_text": "invalid_cookie_without_equals" }]
+        }))
+        .unwrap();
+
+        let err = create_environment_service(&ctx, &request).await.unwrap_err();
+        assert!(err.contains("无效的 Cookie 格式"), "{err}");
+
+        let env_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM environments")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+        let url_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM environment_urls")
+            .fetch_one(&ctx.db)
+            .await
+            .unwrap();
+        assert_eq!(env_count, 0, "事务回滚后不应残留环境记录");
+        assert_eq!(url_count, 0, "事务回滚后不应残留 URL 记录");
+    }
+
+    #[tokio::test]
+    async fn update_environment_rolls_back_when_cookie_is_invalid() {
+        let ctx = test_ctx().await;
+        let create_req: CreateEnvironmentRequest = serde_json::from_value(serde_json::json!({
+            "name": "original-name",
+            "config": config(serde_json::json!({ "name": "original-name", "system": "Windows", "kernel": "Chrome 156" })),
+            "urls": [{ "url": "https://original.example.com" }]
+        }))
+        .unwrap();
+        let uuid = create_environment_service(&ctx, &create_req).await.unwrap();
+
+        let update_req: UpdateEnvironmentRequest = serde_json::from_value(serde_json::json!({
+            "uuid": uuid,
+            "name": "mutated-name",
+            "urls": [{ "url": "https://mutated.example.com" }],
+            "cookies": [{ "site": "https://example.com", "cookie_text": "broken_cookie" }]
+        }))
+        .unwrap();
+
+        assert!(update_environment_service(&ctx, &update_req).await.is_err());
+
+        let env = models::fetch_environment_by_uuid(&ctx.db, uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        let urls = models::fetch_environment_urls(&ctx.db, uuid).await.unwrap();
+        assert_eq!(env.name, "original-name", "事务回滚后原环境名不应被修改");
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].url, "https://original.example.com");
     }
 }

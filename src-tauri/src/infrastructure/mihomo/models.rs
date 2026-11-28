@@ -1,7 +1,6 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 const CLASH_VERGE_REV_APP_ID: &str = "io.github.clash-verge-rev.clash-verge-rev";

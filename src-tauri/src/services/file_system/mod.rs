@@ -1,3 +1,4 @@
+mod dir_size;
 mod storage;
 
 pub use storage::{GetDirectorySizesResponse, StoragePathsResponse, StorageService};

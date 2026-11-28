@@ -227,7 +227,7 @@ pub async fn delete_tag(pool: &Pool<Db>, tag_uuid: Uuid) -> Result<(), Error> {
 /// 创建环境
 /// `uuid` 为空时由数据库生成
 pub async fn insert_environment(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     uuid: Option<Uuid>,
     name: &str,
     description: Option<&str>,
@@ -251,60 +251,36 @@ pub async fn insert_environment(
     .bind(proxy_uuid)
     .bind(system_info)
     .bind(kernel_info)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
 
     Ok(uuid)
 }
 
-/// 查询环境列表（基础信息）
-pub async fn fetch_environments_base(
-    pool: &Pool<Db>,
+fn build_environment_filter_clause(
     group_uuid: Option<Uuid>,
     status: Option<&str>,
     keyword: Option<&str>,
     tag_uuids: Option<&[Uuid]>,
-    offset: i64,
-    limit: i64,
-) -> Result<Vec<EnvironmentRowDto>, Error> {
-    let mut query = String::from(
-        r#"
-        SELECT DISTINCT
-            e.id, e.uuid, e.name, e.description, e.status,
-            e.system_info, e.kernel_info, e.fingerprint_summary,
-            e.group_uuid, e.proxy_uuid,
-            e.last_opened_at, e.created_at, e.updated_at
-        FROM environments e
-        "#,
-    );
-
-    // 如果有标签过滤，需要 JOIN environment_tags 表
-    if tag_uuids.is_some() {
-        query.push_str(" LEFT JOIN environment_tags et ON e.uuid = et.environment_uuid ");
+    uuids: Option<&[Uuid]>,
+) -> (String, usize) {
+    let mut clause = String::new();
+    if tag_uuids.is_some_and(|tags| !tags.is_empty()) {
+        clause.push_str(" LEFT JOIN environment_tags et ON e.uuid = et.environment_uuid ");
     }
-
-    query.push_str(
-        r#"
-        WHERE e.deleted_at IS NULL
-        "#,
-    );
+    clause.push_str(" WHERE e.deleted_at IS NULL ");
 
     let mut param_index = 1;
     let mut conditions = Vec::new();
 
-    // 分组过滤
     if group_uuid.is_some() {
         conditions.push(format!("e.group_uuid = ${}", param_index));
         param_index += 1;
     }
-
-    // 状态过滤
     if status.is_some() {
         conditions.push(format!("e.status = ${}", param_index));
         param_index += 1;
     }
-
-    // 关键词搜索
     if keyword.is_some() {
         conditions.push(format!(
             "(LOWER(e.name) LIKE LOWER(${}) OR CAST(e.uuid AS TEXT) LIKE LOWER(${}))",
@@ -312,8 +288,6 @@ pub async fn fetch_environments_base(
         ));
         param_index += 1;
     }
-
-    // 标签过滤
     if let Some(tags) = tag_uuids {
         if !tags.is_empty() {
             conditions.push(format!(
@@ -323,22 +297,55 @@ pub async fn fetch_environments_base(
             param_index += tags.len();
         }
     }
-
-    // 添加所有条件
-    for condition in conditions {
-        query.push_str(&format!(" AND {}", condition));
+    if let Some(env_uuids) = uuids {
+        if !env_uuids.is_empty() {
+            conditions.push(format!(
+                "e.uuid IN ({})",
+                placeholders(param_index, env_uuids.len())
+            ));
+            param_index += env_uuids.len();
+        }
     }
 
-    query.push_str(&format!(
-        " ORDER BY e.created_at DESC LIMIT ${} OFFSET ${}",
-        param_index,
-        param_index + 1
-    ));
+    for condition in conditions {
+        clause.push_str(&format!(" AND {}", condition));
+    }
 
-    // 构建查询
+    (clause, param_index)
+}
+
+/// 查询环境列表（基础信息）
+pub async fn fetch_environments_base(
+    pool: &Pool<Db>,
+    group_uuid: Option<Uuid>,
+    status: Option<&str>,
+    keyword: Option<&str>,
+    tag_uuids: Option<&[Uuid]>,
+    uuids: Option<&[Uuid]>,
+    offset: i64,
+    limit: i64,
+) -> Result<Vec<EnvironmentRowDto>, Error> {
+    if matches!(uuids, Some([])) {
+        return Ok(Vec::new());
+    }
+
+    let (filter_clause, next_param) =
+        build_environment_filter_clause(group_uuid, status, keyword, tag_uuids, uuids);
+    let query = format!(
+        r#"
+        SELECT DISTINCT
+            e.id, e.uuid, e.name, e.description, e.status,
+            e.system_info, e.kernel_info, e.fingerprint_summary,
+            e.group_uuid, e.proxy_uuid,
+            e.last_opened_at, e.created_at, e.updated_at
+        FROM environments e
+        {filter_clause}
+        ORDER BY e.created_at DESC LIMIT ${next_param} OFFSET ${}
+        "#,
+        next_param + 1
+    );
+
     let mut sql_query = sqlx::query_as::<_, EnvironmentRowDto>(&query);
-
-    // 绑定参数
     if let Some(g) = group_uuid {
         sql_query = sql_query.bind(g);
     }
@@ -346,17 +353,18 @@ pub async fn fetch_environments_base(
         sql_query = sql_query.bind(s);
     }
     if let Some(k) = keyword {
-        let search_pattern = format!("%{}%", k);
-        sql_query = sql_query.bind(search_pattern);
+        sql_query = sql_query.bind(format!("%{}%", k));
     }
     if let Some(tags) = tag_uuids {
-        if !tags.is_empty() {
-            for tag_uuid in tags {
-                sql_query = sql_query.bind(tag_uuid);
-            }
+        for tag_uuid in tags {
+            sql_query = sql_query.bind(tag_uuid);
         }
     }
-
+    if let Some(env_uuids) = uuids {
+        for env_uuid in env_uuids {
+            sql_query = sql_query.bind(env_uuid);
+        }
+    }
     sql_query = sql_query.bind(limit).bind(offset);
 
     let recs = sql_query.fetch_all(pool).await?;
@@ -402,67 +410,17 @@ pub async fn fetch_environments_count(
     status: Option<&str>,
     keyword: Option<&str>,
     tag_uuids: Option<&[Uuid]>,
+    uuids: Option<&[Uuid]>,
 ) -> Result<i64, Error> {
-    let mut query = String::from(
-        r#"
-        SELECT COUNT(DISTINCT e.id) FROM environments e
-        "#,
-    );
-
-    // 如果有标签过滤，需要 JOIN environment_tags 表
-    if tag_uuids.is_some() {
-        query.push_str(" LEFT JOIN environment_tags et ON e.uuid = et.environment_uuid ");
+    if matches!(uuids, Some([])) {
+        return Ok(0);
     }
 
-    query.push_str(
-        r#"
-        WHERE e.deleted_at IS NULL
-        "#,
-    );
+    let (filter_clause, _) =
+        build_environment_filter_clause(group_uuid, status, keyword, tag_uuids, uuids);
+    let query = format!("SELECT COUNT(DISTINCT e.id) FROM environments e {filter_clause}");
 
-    let mut param_index = 1;
-    let mut conditions = Vec::new();
-
-    // 分组过滤
-    if group_uuid.is_some() {
-        conditions.push(format!("e.group_uuid = ${}", param_index));
-        param_index += 1;
-    }
-
-    // 状态过滤
-    if status.is_some() {
-        conditions.push(format!("e.status = ${}", param_index));
-        param_index += 1;
-    }
-
-    // 关键词搜索
-    if keyword.is_some() {
-        conditions.push(format!(
-            "(LOWER(e.name) LIKE LOWER(${}) OR CAST(e.uuid AS TEXT) LIKE LOWER(${}))",
-            param_index, param_index
-        ));
-        param_index += 1;
-    }
-
-    // 标签过滤
-    if let Some(tags) = tag_uuids {
-        if !tags.is_empty() {
-            conditions.push(format!(
-                "et.tag_uuid IN ({})",
-                placeholders(param_index, tags.len())
-            ));
-        }
-    }
-
-    // 添加所有条件
-    for condition in conditions {
-        query.push_str(&format!(" AND {}", condition));
-    }
-
-    // 构建查询
     let mut sql_query = sqlx::query_scalar::<_, i64>(&query);
-
-    // 绑定参数
     if let Some(g) = group_uuid {
         sql_query = sql_query.bind(g);
     }
@@ -470,14 +428,16 @@ pub async fn fetch_environments_count(
         sql_query = sql_query.bind(s);
     }
     if let Some(k) = keyword {
-        let search_pattern = format!("%{}%", k);
-        sql_query = sql_query.bind(search_pattern);
+        sql_query = sql_query.bind(format!("%{}%", k));
     }
     if let Some(tags) = tag_uuids {
-        if !tags.is_empty() {
-            for tag_uuid in tags {
-                sql_query = sql_query.bind(tag_uuid);
-            }
+        for tag_uuid in tags {
+            sql_query = sql_query.bind(tag_uuid);
+        }
+    }
+    if let Some(env_uuids) = uuids {
+        for env_uuid in env_uuids {
+            sql_query = sql_query.bind(env_uuid);
         }
     }
 
@@ -517,7 +477,7 @@ pub async fn fetch_environment_by_uuid(
 
 /// 更新环境基础信息
 pub async fn update_environment(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     env_uuid: Uuid,
     name: Option<&str>,
     description: Option<&str>,
@@ -536,14 +496,14 @@ pub async fn update_environment(
     .bind(description)
     .bind(group_uuid)
     .bind(env_uuid)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(())
 }
 
 pub async fn update_environment_kernel_info(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     env_uuid: Uuid,
     kernel_info: &str,
 ) -> Result<(), Error> {
@@ -553,7 +513,7 @@ pub async fn update_environment_kernel_info(
     )
     .bind(kernel_info)
     .bind(env_uuid)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -902,7 +862,7 @@ async fn delete_environment_relations(
 
 /// 创建或更新环境配置
 pub async fn upsert_environment_config(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     env_uuid: Uuid,
     window_info: &serde_json::Value,
     basic_settings: &serde_json::Value,
@@ -934,7 +894,7 @@ pub async fn upsert_environment_config(
     .bind(device_settings)
     .bind(preference_settings)
     .bind(project_metadata)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
 
     Ok(id)
@@ -1009,7 +969,7 @@ pub async fn fetch_environment_configs_by_uuids(
 
 /// 为环境添加标签
 pub async fn insert_environment_tag(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     env_uuid: Uuid,
     tag_uuid: Uuid,
 ) -> Result<(), Error> {
@@ -1022,7 +982,7 @@ pub async fn insert_environment_tag(
     )
     .bind(env_uuid)
     .bind(tag_uuid)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(())
@@ -1373,7 +1333,7 @@ pub async fn delete_template(pool: &Pool<Db>, template_uuid: Uuid) -> Result<(),
 
 /// 添加环境 URL
 pub async fn insert_environment_url(
-    pool: &Pool<Db>,
+    executor: impl sqlx::Executor<'_, Database = Db>,
     env_uuid: Uuid,
     url: &str,
     title: Option<&str>,
@@ -1390,7 +1350,7 @@ pub async fn insert_environment_url(
     .bind(url)
     .bind(title)
     .bind(sort_order.unwrap_or(0))
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
 
     Ok(id)
@@ -1484,14 +1444,17 @@ pub async fn delete_environment_url(pool: &Pool<Db>, url_id: i32) -> Result<(), 
 }
 
 /// 清空环境的所有 URL
-pub async fn clear_environment_urls(pool: &Pool<Db>, env_uuid: Uuid) -> Result<u64, Error> {
+pub async fn clear_environment_urls(
+    executor: impl sqlx::Executor<'_, Database = Db>,
+    env_uuid: Uuid,
+) -> Result<u64, Error> {
     let result = sqlx::query(
         r#"
         DELETE FROM environment_urls WHERE environment_uuid = $1
         "#,
     )
     .bind(env_uuid)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(result.rows_affected())
@@ -1540,6 +1503,15 @@ pub async fn batch_insert_environment_cookies(
     env_uuid: Uuid,
     cookies: &[CookieInput],
 ) -> Result<i32, Error> {
+    let mut conn = pool.acquire().await?;
+    batch_insert_environment_cookies_in(&mut conn, env_uuid, cookies).await
+}
+
+pub(crate) async fn batch_insert_environment_cookies_in(
+    conn: &mut sqlx::SqliteConnection,
+    env_uuid: Uuid,
+    cookies: &[CookieInput],
+) -> Result<i32, Error> {
     let mut count = 0;
     for cookie in cookies {
         sqlx::query(
@@ -1558,7 +1530,7 @@ pub async fn batch_insert_environment_cookies(
         .bind(cookie.http_only.unwrap_or(false))
         .bind(cookie.secure.unwrap_or(false))
         .bind(cookie.same_site.as_deref().unwrap_or("Lax"))
-        .execute(pool)
+        .execute(&mut *conn)
         .await?;
         count += 1;
     }
@@ -1627,14 +1599,17 @@ pub async fn delete_environment_cookie(pool: &Pool<Db>, cookie_id: i32) -> Resul
 }
 
 /// 清空环境的所有 Cookies
-pub async fn clear_environment_cookies(pool: &Pool<Db>, env_uuid: Uuid) -> Result<u64, Error> {
+pub async fn clear_environment_cookies(
+    executor: impl sqlx::Executor<'_, Database = Db>,
+    env_uuid: Uuid,
+) -> Result<u64, Error> {
     let result = sqlx::query(
         r#"
         DELETE FROM environment_cookies WHERE environment_uuid = $1
         "#,
     )
     .bind(env_uuid)
-    .execute(pool)
+    .execute(executor)
     .await?;
 
     Ok(result.rows_affected())

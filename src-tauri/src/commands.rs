@@ -58,6 +58,7 @@ pub fn register_handles() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync +
         environment::close_environment_rpa_tab,
         environment::get_environment_status,
         environment::get_all_environment_statuses,
+        environment::trim_environments_memory,
         // File system commands
         file_system::read_text_file,
         file_system::write_text_file,
@@ -77,7 +78,6 @@ pub fn register_handles() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync +
         rpa::send_rpa_notification,
         // Auth commands
         // Core utilities
-        crate::core::utils::process::kill_process,
         crate::core::utils::process::find_process,
         // Logging commands
         logging::log_info,

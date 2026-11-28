@@ -46,7 +46,7 @@ import {
   listProxies,
   deleteProxy,
   refreshEnvironmentProxy,
-  ProxyItem,
+  type ProxyItem,
   setEnvironmentProxy,
 } from '../api';
 import {
@@ -250,7 +250,9 @@ export function EnvironmentSelectProxyDialog({ onComplete }: EnvironmentSelectPr
         return;
       }
 
-      const bindings = await getEnvironmentLocalProxyBindings().catch(() => ({}));
+      const bindings = await getEnvironmentLocalProxyBindings().catch(
+        (): Record<string, { node_name: string }> => ({})
+      );
       if (cancelled) {
         return;
       }

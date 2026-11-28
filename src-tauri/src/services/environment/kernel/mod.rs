@@ -335,6 +335,12 @@ impl KernelService {
         runtime_bridge::get_all_environment_statuses().await
     }
 
+    pub async fn trim_environment_memory(
+        env_uuid: Option<String>,
+    ) -> Result<crate::infrastructure::runtime::TrimMemoryReport> {
+        runtime_bridge::trim_environment_memory(env_uuid).await
+    }
+
     pub async fn set_window_bounds(
         env_uuid: String,
         x: i32,

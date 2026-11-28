@@ -126,39 +126,45 @@ export function useEnvironments({ page, pageSize, groupUuid, keyword, tagUuids, 
       setError(null);
 
       try {
-        // 已打开视图：从 Tauri 获取运行中的环境 ID，然后在客户端过滤
+        const baseFilters: Record<string, unknown> = {};
+        if (groupUuid) baseFilters.group_uuid = groupUuid;
+        if (keyword) baseFilters.keyword = keyword;
+        if (tagUuids && tagUuids.length > 0) baseFilters.tag_uuids = tagUuids;
+
+        // 已打开视图：先获取运行中的环境 UUID，再走服务端精准分页，避免全量拉取 9999 条数据驻留内存
         if (viewType === 'opened') {
-          const [connectedEnvIds, allEnvsData, groupsData, tagsData, bindings, localProxies] =
-            await Promise.all([
-            invoke<string[]>('get_connected_environments').catch(() => []),
-            listEnvironments({
-              page: 1,
-              page_size: 9999, // 获取所有环境用于客户端过滤
-              filters: undefined,
-            }),
+          const [connectedEnvIds, groupsData, tagsData, bindings, localProxies] = await Promise.all([
+            invoke<string[]>('get_connected_environments').catch((): string[] => []),
             listGroups().catch(() => []),
             listTags().catch(() => []),
             getEnvironmentLocalProxyBindings().catch(() => ({})),
             getLocalMihomoProxyRecords().catch(() => []),
           ]);
 
+          if (connectedEnvIds.length === 0) {
+            if (!cancelled) {
+              setEnvironments([]);
+              setTotal(0);
+              setGroups(groupsData ?? []);
+              setTags(tagsData ?? []);
+            }
+            return;
+          }
+
+          const openedEnvsData = await listEnvironments({
+            page,
+            page_size: pageSize,
+            filters: {
+              ...baseFilters,
+              uuids: connectedEnvIds,
+            },
+          });
+
           if (!cancelled) {
-            // 过滤出运行中的环境
-            const connectedEnvs = applyLocalProxyBindings(
-              (allEnvsData.items ?? []).filter((env) =>
-              connectedEnvIds.includes(env.uuid)
-              ),
-              bindings,
-              localProxies
+            setEnvironments(
+              applyLocalProxyBindings(openedEnvsData.items ?? [], bindings, localProxies)
             );
-
-            // 客户端分页
-            const startIndex = (page - 1) * pageSize;
-            const endIndex = startIndex + pageSize;
-            const paginatedEnvs = connectedEnvs.slice(startIndex, endIndex);
-
-            setEnvironments(paginatedEnvs);
-            setTotal(connectedEnvs.length);
+            setTotal(openedEnvsData.total ?? 0);
             setGroups(groupsData ?? []);
             setTags(tagsData ?? []);
           }
@@ -166,10 +172,7 @@ export function useEnvironments({ page, pageSize, groupUuid, keyword, tagUuids, 
         }
 
         // 回收站或正常视图：使用服务端分页
-        const filters: any = {};
-        if (groupUuid) filters.group_uuid = groupUuid;
-        if (keyword) filters.keyword = keyword;
-        if (tagUuids && tagUuids.length > 0) filters.tag_uuids = tagUuids;
+        const filters = baseFilters;
 
         const apiCall = viewType === 'trash' ? listRecycleBin : listEnvironments;
         const [envsData, groupsData, tagsData, bindings, localProxies] = await Promise.all([

@@ -29,6 +29,7 @@ export interface ListEnvironmentsRequest {
     status?: string;
     group_uuid?: string;
     tag_uuids?: string[];
+    uuids?: string[];
     created_from?: string;
     created_to?: string;
   };

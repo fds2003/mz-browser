@@ -20,6 +20,8 @@ pub(crate) struct OpenTab;
 pub(crate) struct Click;
 pub(crate) struct Type;
 pub(crate) struct PressKey;
+pub(crate) struct Scroll;
+pub(crate) struct FillBoundAccount;
 pub(crate) struct ReadField;
 
 pub fn routes() -> Vec<ToolRoute<McpServer>> {
@@ -29,6 +31,8 @@ pub fn routes() -> Vec<ToolRoute<McpServer>> {
         .with_async_tool::<Click>()
         .with_async_tool::<Type>()
         .with_async_tool::<PressKey>()
+        .with_async_tool::<Scroll>()
+        .with_async_tool::<FillBoundAccount>()
         .into_iter()
         .collect()
 }
@@ -96,6 +100,18 @@ pub struct PressKeyInput {
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
+pub struct ScrollInput {
+    /// Environment UUID (must be authorized).
+    pub env_uuid: String,
+    /// Page id from mz_browser_tabs.
+    pub page_id: String,
+    /// Scroll direction: "down", "up", "top", or "bottom".
+    pub direction: String,
+    /// Scroll distance in pixels (1..=10000, default 600; used for "down" and "up").
+    pub amount: Option<i64>,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
 pub struct ReadFieldInput {
     /// Environment UUID (must be authorized).
     pub env_uuid: String,
@@ -103,6 +119,32 @@ pub struct ReadFieldInput {
     pub page_id: String,
     /// Element id of an input or password field from a fresh mz_browser_snapshot.
     pub node_id: String,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+pub struct FillBoundAccountInput {
+    /// Environment UUID (must be authorized).
+    pub env_uuid: String,
+    /// Page id from mz_browser_tabs.
+    pub page_id: String,
+    /// Snapshot node id of the username/email field (optional).
+    #[serde(default)]
+    pub username_node_id: Option<String>,
+    /// Snapshot node id of the password field (optional).
+    #[serde(default)]
+    pub password_node_id: Option<String>,
+    /// 0-based index among bound accounts when an environment has multiple (default 0).
+    #[serde(default)]
+    pub account_index: Option<usize>,
+    /// Optional substring to match against platform_url or platform_name.
+    #[serde(default)]
+    pub platform_hint: Option<String>,
+    /// Clear existing input before filling (default true).
+    #[serde(default)]
+    pub clear: Option<bool>,
+    /// Press Enter after filling (default false).
+    #[serde(default)]
+    pub submit: bool,
 }
 
 macro_rules! act_tool {
@@ -151,6 +193,19 @@ act_tool!(
     "mz_browser_press_key",
     "Press one allowed key (Enter, Tab, Escape, arrows, paging keys, Backspace, Delete) in an authorized page."
 );
+act_tool!(
+    Scroll,
+    ScrollInput,
+    "mz_browser_scroll",
+    "Scroll an authorized page ('down', 'up', 'top', or 'bottom') to reveal lazy-loaded content."
+);
+
+act_tool!(
+    FillBoundAccount,
+    FillBoundAccountInput,
+    "mz_browser_fill_bound_account",
+    "Fill an authorized environment's bound platform account credentials directly into the page's username and/or password fields without exposing plaintext passwords to the caller."
+);
 
 act_tool!(
     ReadField,
@@ -159,6 +214,40 @@ act_tool!(
     "Read the real current value of an input or password field by its snapshot id. Only available with full page access; the result is secret data."
 );
 
+impl AsyncTool<McpServer> for FillBoundAccount {
+    async fn invoke(service: &McpServer, i: Self::Parameter) -> Result<ReadOutput, McpToolError> {
+        if i.page_id.is_empty() || i.page_id.len() > 128 {
+            return Err(McpToolError::invalid_params("Invalid page_id"));
+        }
+        let username_node = i.username_node_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let password_node = i.password_node_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if username_node.is_none() && password_node.is_none() {
+            return Err(McpToolError::invalid_params(
+                "At least one of username_node_id or password_node_id must be provided",
+            ));
+        }
+        if let Some(id) = username_node {
+            check_ids(&i.page_id, id)?;
+        }
+        if let Some(id) = password_node {
+            check_ids(&i.page_id, id)?;
+        }
+        let data = browser::fill_bound_account(
+            service,
+            &i.env_uuid,
+            &i.page_id,
+            username_node,
+            password_node,
+            i.account_index,
+            i.platform_hint.as_deref(),
+            i.clear.unwrap_or(true),
+            i.submit,
+        )
+        .await?;
+        Ok(ReadOutput { data })
+    }
+}
+
 impl AsyncTool<McpServer> for ReadField {
     async fn invoke(service: &McpServer, i: Self::Parameter) -> Result<ReadOutput, McpToolError> {
         check_ids(&i.page_id, &i.node_id)?;
@@ -166,6 +255,26 @@ impl AsyncTool<McpServer> for ReadField {
             service,
             &i.env_uuid,
             ActOp::ReadField { page_id: &i.page_id, node_id: &i.node_id },
+        )
+        .await?;
+        Ok(ReadOutput { data })
+    }
+}
+
+impl AsyncTool<McpServer> for Scroll {
+    async fn invoke(service: &McpServer, i: Self::Parameter) -> Result<ReadOutput, McpToolError> {
+        if i.page_id.is_empty() || i.page_id.len() > 128 {
+            return Err(McpToolError::invalid_params("Invalid page_id"));
+        }
+        let amount = i.amount.unwrap_or(600);
+        let data = browser::act(
+            service,
+            &i.env_uuid,
+            ActOp::Scroll {
+                page_id: &i.page_id,
+                direction: &i.direction,
+                amount,
+            },
         )
         .await?;
         Ok(ReadOutput { data })

@@ -43,7 +43,7 @@ const CreateWindowPage: React.FC = () => {
     try {
       const [detail, localBindings] = await Promise.all([
         getEnvironment({ uuid }),
-        getEnvironmentLocalProxyBindings().catch(() => ({})),
+        getEnvironmentLocalProxyBindings().catch((): Record<string, { node_name: string }> => ({})),
       ]);
       const config = transformEnvironmentConfigToWindowConfig(detail);
       const localBinding = localBindings[uuid];

@@ -61,7 +61,7 @@ impl ProxyConfig {
     }
 
     /// 兼容旧调用链。
-    pub fn decrypt_password(mut self) -> Result<Self, String> {
+    pub fn decrypt_password(self) -> Result<Self, String> {
         Ok(self)
     }
 

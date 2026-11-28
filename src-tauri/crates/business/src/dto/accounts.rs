@@ -32,3 +32,11 @@ pub struct EnvironmentAccountDto {
     pub sort_order: Option<i32>,
     pub created_at: DateTime<Utc>,
 }
+
+/// 批量查询环境关联平台账号的行结构
+#[derive(Debug, Clone, FromRow)]
+pub struct EnvironmentPlatformAccountRowDto {
+    pub environment_uuid: Uuid,
+    #[sqlx(flatten)]
+    pub account: PlatformAccountDto,
+}

@@ -25,6 +25,7 @@ export interface ProxyDto {
   username?: string;
   password?: string; // 后端返回的密码
   country?: string;
+  countryCode?: string;
   city?: string;
   remark?: string;
   status: string;
@@ -47,6 +48,7 @@ export interface Proxy {
   username?: string;
   password?: string; // 密码
   country?: string;
+  countryCode?: string;
   city?: string;
   remark?: string;
   status: 'healthy' | 'unreachable' | 'unknown';
@@ -67,6 +69,7 @@ export interface ProxyFormData {
   username: string;
   password: string;
   country: string;
+  city?: string;
   remark: string;
 }
 
@@ -151,6 +154,7 @@ export interface CreateProxyRequest {
   username?: string;
   password?: string;
   country?: string;
+  countryCode?: string;
   city?: string;
 }
 
@@ -177,6 +181,7 @@ export async function updateProxy(data: {
   username?: string;
   password?: string;
   country?: string;
+  countryCode?: string;
   city?: string;
 }): Promise<void> {
   const result = await post(API_ENDPOINTS.UPDATE_PROXY, data);

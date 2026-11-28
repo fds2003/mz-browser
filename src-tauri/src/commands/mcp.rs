@@ -1,5 +1,4 @@
 use tauri::AppHandle;
-use tauri::Manager;
 
 use crate::{
     app::context::AppContext,

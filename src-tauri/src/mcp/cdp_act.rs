@@ -241,6 +241,66 @@ pub async fn press_key(
     current_state(conn, origins, &page.target_id).await
 }
 
+pub async fn scroll(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    direction: &str,
+    amount: i64,
+) -> Result<Value, McpToolError> {
+    if !matches!(direction, "down" | "up" | "top" | "bottom") {
+        return Err(invalid("direction must be 'down', 'up', 'top', or 'bottom'"));
+    }
+    if !(1..=10_000).contains(&amount) {
+        return Err(invalid("amount must be between 1 and 10000"));
+    }
+
+    let (page, session) = attach_authorized(conn, origins, page_id).await?;
+    bring_to_front(conn, &session).await;
+
+    match direction {
+        "down" | "up" => {
+            let delta_y = if direction == "down" { amount } else { -amount };
+            conn.send(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": 200,
+                    "y": 200,
+                    "deltaX": 0,
+                    "deltaY": delta_y
+                }),
+                Some(&session),
+            )
+            .await?;
+        }
+        "top" => {
+            conn.send(
+                "Runtime.evaluate",
+                json!({ "expression": "window.scrollTo(0, 0)", "returnByValue": true }),
+                Some(&session),
+            )
+            .await?;
+        }
+        "bottom" => {
+            conn.send(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "window.scrollTo(0, Math.max(document.body?.scrollHeight || 0, document.documentElement?.scrollHeight || 0))",
+                    "returnByValue": true
+                }),
+                Some(&session),
+            )
+            .await?;
+        }
+        _ => unreachable!(),
+    }
+
+    let mut state = current_state(conn, origins, &page.target_id).await?;
+    state["direction"] = json!(direction);
+    Ok(state)
+}
+
 pub async fn type_text(
     conn: &mut CdpConnection,
     origins: &[String],
@@ -254,7 +314,7 @@ pub async fn type_text(
         return Err(invalid("Text must be 1 to 2000 characters"));
     }
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
-    let (node, backend, secret) = find_node(conn, &session, node_id).await?;
+    let (node, backend, _secret) = find_node(conn, &session, node_id).await?;
     if !node_is_editable(&node) {
         return Err(invalid("Element is not an editable field"));
     }
@@ -331,6 +391,7 @@ pub async fn read_field(
 }
 
 /// Short, log-safe description (never includes typed text).
+#[allow(dead_code)]
 pub fn describe(action: &str, page_id: &str) -> String {
     format!("{action} page={}", truncate(page_id, 64))
 }
@@ -610,5 +671,29 @@ Connection: close
         assert!(press_key(&mut conn, &origins(), "A", "Enter").await.is_ok());
         let result = press_key(&mut conn, &origins(), "A", "Control+C").await;
         assert!(matches!(result, Err(McpToolError::InvalidParams(_))));
+    }
+
+    #[tokio::test]
+    async fn scroll_validates_direction_and_amount_and_dispatches_wheel() {
+        let (url, log) = fake_kernel(page_replies()).await;
+        let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
+        assert!(matches!(
+            scroll(&mut conn, &origins(), "A", "diagonal", 300).await,
+            Err(McpToolError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            scroll(&mut conn, &origins(), "A", "down", 0).await,
+            Err(McpToolError::InvalidParams(_))
+        ));
+
+        let ok = scroll(&mut conn, &origins(), "A", "down", 450).await.unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["direction"], "down");
+        let calls = log.lock().unwrap();
+        assert!(calls.iter().any(|req| {
+            req["method"] == "Input.dispatchMouseEvent"
+                && req["params"]["type"] == "mouseWheel"
+                && req["params"]["deltaY"] == 450
+        }));
     }
 }

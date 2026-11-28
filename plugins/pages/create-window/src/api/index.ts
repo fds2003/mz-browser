@@ -252,7 +252,7 @@ export async function updateBrowserKernel(kernelId: string): Promise<void> {
  */
 export function transformWindowConfigToRequest(
   config: WindowConfig,
-  options: CreateEnvironmentOptions
+  options: CreateEnvironmentOptions = {}
 ): CreateEnvironmentRequest {
   return {
     name: config.windowInfo.name || '新窗口',

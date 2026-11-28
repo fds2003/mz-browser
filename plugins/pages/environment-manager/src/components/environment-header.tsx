@@ -44,6 +44,31 @@ export function EnvironmentHeader({ environments, total, onComplete, onManageTag
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [searchDialogOpen, setSearchDialogOpen] = useState(false);
   const [importBundle, setImportBundle] = useState<EnvironmentBundle | null>(null);
+  const [trimmingMemory, setTrimmingMemory] = useState(false);
+
+  const handleTrimMemory = async () => {
+    if (trimmingMemory) return;
+    setTrimmingMemory(true);
+    try {
+      const report = await invoke<{
+        environments_trimmed: number;
+        processes_trimmed: number;
+        reclaimed_bytes: number;
+      }>('trim_environments_memory', {});
+      if (report.processes_trimmed === 0) {
+        toast.info('当前没有运行中的浏览器进程需要释放内存');
+      } else {
+        const mb = (report.reclaimed_bytes / (1024 * 1024)).toFixed(1);
+        toast.success(
+          `已裁剪 ${report.environments_trimmed} 个环境 / ${report.processes_trimmed} 个进程工作集，释放约 ${mb} MB`
+        );
+      }
+    } catch (error) {
+      toast.error(`释放内存失败: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setTrimmingMemory(false);
+    }
+  };
 
   const chooseImportFile = async () => {
     try {
@@ -107,6 +132,15 @@ export function EnvironmentHeader({ environments, total, onComplete, onManageTag
         title={t('header.title', { defaultValue: '环境' })}
         actions={
           <>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={trimmingMemory}
+              onClick={() => void handleTrimMemory()}
+            >
+              <Cpu className="h-4 w-4" />
+              {trimmingMemory ? '释放中...' : '释放内存'}
+            </Button>
             <Button variant="outline" size="sm" onClick={() => void openSyncerWindow()}>
               <MousePointer2 className="h-4 w-4" />
               {t('stats.syncer') || '同步器'}

@@ -1,6 +1,6 @@
 [package]
 name = "mz-browser"
-version = "0.0.3"
+version = "0.0.4"
 description = "MZ指纹浏览器"
 authors = ["liusnew"]
 edition = "2024"
@@ -110,3 +110,8 @@ all = "warn"
 [features]
 desktop-e2e = ["runtime/desktop-e2e"]
 production = ["tauri/custom-protocol", "runtime/production"]
+
+[profile.release]
+codegen-units = 4
+lto = "thin"
+strip = "symbols"

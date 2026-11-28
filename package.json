@@ -1,7 +1,7 @@
 {
   "name": "mz-browser",
   "private": true,
-  "version": "0.0.3",
+  "version": "0.0.4",
   "type": "module",
   "scripts": {
     "typecheck:regression": "tsc --noEmit -p tsconfig.regression.json",
@@ -68,7 +68,6 @@
     "@tauri-apps/plugin-process": "^2.3.1",
     "@tauri-apps/plugin-store": "^2.4.2",
     "@tauri-apps/plugin-updater": "2.9.0",
-    "antd": "^6.7.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",

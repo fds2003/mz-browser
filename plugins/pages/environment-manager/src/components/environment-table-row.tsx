@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { useDefaultBrowserStore } from '../stores/default-browser-store';
@@ -583,7 +583,7 @@ function ActionsDropdown({
 /**
  * 环境表格行组件
  */
-export function EnvironmentTableRow({
+export const EnvironmentTableRow = memo(function EnvironmentTableRow({
   environment,
   index,
   isSelected = false,
@@ -594,17 +594,19 @@ export function EnvironmentTableRow({
 }: EnvironmentTableRowProps) {
   const { t } = useTranslation('environment');
   const unsetText = t('table.unset');
-  const dialogStore = useEnvironmentDialogStore();
-  const runningEnvsStore = useRunningEnvsStore();
-  const filtersStore = useEnvironmentFiltersStore();
+  const dialogStore = useEnvironmentDialogStore.getState();
+  const isTrashMode = useEnvironmentFiltersStore((s) => s.viewType === 'trash');
   const operations = useEnvironmentOperations(onComplete);
 
-  // 使用 store 中的运行状态
-  const isRunning = runningEnvsStore.isRunning(environment.uuid);
-  const isStarting = runningEnvsStore.isStarting(environment.uuid);
-  const isStopping = runningEnvsStore.isStopping(environment.uuid);
-  const currentStatus = runningEnvsStore.getStatus(environment.uuid);
-  const isShaking = runningEnvsStore.isShaking(environment.uuid);
+  // 仅订阅当前行的运行状态，避免其他环境状态变化触发整表重渲染
+  const currentStatus = useRunningEnvsStore((s) => s.statusCache.get(environment.uuid));
+  const isShaking = useRunningEnvsStore((s) => {
+    const timestamp = s.shakeCache.get(environment.uuid);
+    return !!timestamp && Date.now() - timestamp < 500;
+  });
+  const isRunning = currentStatus === 'running';
+  const isStarting = currentStatus === 'starting';
+  const isStopping = currentStatus === 'stopping';
 
   // 本地停止状态，用于立即触发动画
   const [isLocalStopping, setIsLocalStopping] = useState(false);
@@ -661,10 +663,11 @@ export function EnvironmentTableRow({
     if (currentStatus === 'running' && startingProgress > 0) {
       setStartingProgress(100);
       // 等待 CSS 动画播放完成（1500ms）后重置
-      setTimeout(() => {
+      const timer = globalThis.setTimeout(() => {
         setStartingProgress(0);
         setStartingPausePoint(0);
       }, 1500);
+      return () => globalThis.clearTimeout(timer);
     }
   }, [currentStatus, startingProgress]);
 
@@ -690,13 +693,14 @@ export function EnvironmentTableRow({
     if (currentStatus === 'stopped' && stoppingProgress > 0) {
       setStoppingProgress(100);
       // 动画结束后重置
-      setTimeout(() => {
+      const timer = globalThis.setTimeout(() => {
         setStoppingProgress(0);
         setStoppingPausePoint(0);
         setIsLocalStopping(false);
       }, 300);
+      return () => globalThis.clearTimeout(timer);
     }
-  }, [currentStatus, isRunning, stoppingProgress]);
+  }, [currentStatus, stoppingProgress]);
 
   // 默认浏览器：同一时刻只有一个环境，外部软件里的链接固定在它里面打开
   const defaultBrowserEnvUuid = useDefaultBrowserStore((s) => s.state.environmentUuid);
@@ -744,7 +748,6 @@ export function EnvironmentTableRow({
   };
 
   // 获取当前视图类型
-  const isTrashMode = filtersStore.viewType === 'trash';
 
   // 切换环境状态
   const handleToggle = async () => {
@@ -1069,4 +1072,4 @@ export function EnvironmentTableRow({
       </DataTableActionsCell>
     </DataTableRowContainer>
   );
-}
+});

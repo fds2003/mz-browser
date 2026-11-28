@@ -305,12 +305,13 @@ export function CreateWindowProxyDrawer({
       });
 
       if (result.success && result.ip_info) {
+        const ipInfo = result.ip_info;
         setProxyTestResults((prev) =>
           new Map(prev).set(proxy.uuid, {
             status: 'healthy',
-            ip: result.ip_info.ip,
-            country: result.ip_info.country,
-            country_code: result.ip_info.country_code,
+            ip: ipInfo.ip,
+            country: ipInfo.country,
+            country_code: ipInfo.country_code,
             latency: result.latency_ms,
           })
         );

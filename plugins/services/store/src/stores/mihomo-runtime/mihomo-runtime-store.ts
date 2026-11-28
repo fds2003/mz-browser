@@ -1,11 +1,7 @@
 import { create } from 'zustand';
 import { invoke } from '@/lib/tauri';
 
-const MIHOMO_PROCESS_GROUPS = [
-  ['clash-verge'],
-  ['clash-verge-rev'],
-  ['mihomo'],
-];
+const MIHOMO_PROCESS_NAMES = ['clash-verge', 'clash-verge-rev', 'mihomo'];
 const MIHOMO_PROCESS_POLL_INTERVAL_MS = 30_000;
 
 interface ProcessInfo {
@@ -45,20 +41,10 @@ interface MihomoRuntimeState {
 let pollingTimer: number | null = null;
 
 async function queryMihomoProcess(): Promise<FindProcessResult> {
-  for (const names of MIHOMO_PROCESS_GROUPS) {
-    const result = await invoke<FindProcessResult>('find_process', {
-      names,
-      matchAll: names.length > 1,
-    });
-    if (result.running) {
-      return result;
-    }
-  }
-
-  return {
-    running: false,
-    process: null,
-  };
+  return invoke<FindProcessResult>('find_process', {
+    names: MIHOMO_PROCESS_NAMES,
+    matchAll: false,
+  });
 }
 
 export const useMihomoRuntimeStore = create<MihomoRuntimeState>((set, get) => ({

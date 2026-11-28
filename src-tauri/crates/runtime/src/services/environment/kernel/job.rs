@@ -1,3 +1,4 @@
+use super::types::TrimMemoryReport;
 use crate::app::{Result, RuntimeError};
 #[cfg(target_os = "windows")]
 use std::collections::HashMap;
@@ -11,10 +12,16 @@ use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
     System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     },
-    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SET_QUOTA, PROCESS_TERMINATE, PROCESS_SYNCHRONIZE},
+    System::Memory::SetProcessWorkingSetSizeEx,
+    System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+    System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, WaitForSingleObject,
+    },
 };
 
 #[cfg(target_os = "windows")]
@@ -75,6 +82,78 @@ impl JobHandle {
     fn terminate(&self) -> Result<()> {
         unsafe { TerminateJobObject(self.handle, 1) }.map_err(|error| RuntimeError::Internal(format!("Cannot terminate owned browser job: {error}")))
     }
+
+    /// 列出 Job 内所有存活进程 PID 并裁剪其工作集（释放非活跃物理内存页）。
+    fn trim_working_set(&self) -> (usize, u64) {
+        const MAX_PIDS: usize = 512;
+        let header_size = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        let total_size = header_size + MAX_PIDS * std::mem::size_of::<usize>();
+        let mut buffer = vec![0u8; total_size];
+
+        let ok = unsafe {
+            QueryInformationJobObject(
+                Some(self.handle),
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr() as *mut _,
+                buffer.len() as u32,
+                None,
+            )
+            .is_ok()
+        };
+        if !ok {
+            return (0, 0);
+        }
+
+        let list_ptr = buffer.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+        let count = unsafe { (*list_ptr).NumberOfProcessIdsInList as usize }.min(MAX_PIDS);
+        let pids_ptr = unsafe { (*list_ptr).ProcessIdList.as_ptr() };
+        let pids = unsafe { std::slice::from_raw_parts(pids_ptr, count) };
+
+        let mut trimmed_count = 0usize;
+        let mut reclaimed_bytes = 0u64;
+
+        for &pid_raw in pids {
+            let pid = pid_raw as u32;
+            if pid == 0 {
+                continue;
+            }
+            unsafe {
+                let Ok(handle) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
+                    false,
+                    pid,
+                ) else {
+                    continue;
+                };
+                let before = process_working_set_bytes(handle);
+                let trimmed = SetProcessWorkingSetSizeEx(
+                    handle,
+                    usize::MAX,
+                    usize::MAX,
+                    windows::Win32::System::Memory::SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                )
+                .is_ok();
+                if trimmed {
+                    trimmed_count += 1;
+                    let after = process_working_set_bytes(handle);
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(before.saturating_sub(after));
+                }
+                let _ = CloseHandle(handle);
+            }
+        }
+
+        (trimmed_count, reclaimed_bytes)
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn process_working_set_bytes(handle: HANDLE) -> u64 {
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let ok = unsafe {
+        GetProcessMemoryInfo(handle, &mut counters, counters.cb).is_ok()
+    };
+    if ok { counters.WorkingSetSize as u64 } else { 0 }
 }
 
 #[cfg(target_os = "windows")]
@@ -156,6 +235,42 @@ impl JobManager {
         } else { Ok(None) }
     }
 
+    /// 裁剪指定环境（或全部受管环境）的浏览器进程工作集内存。
+    #[cfg(target_os = "windows")]
+    pub async fn trim_working_set(&self, env_uuid: Option<&str>) -> TrimMemoryReport {
+        let targets: Vec<Arc<JobHandle>> = {
+            let jobs = self.jobs.read().await;
+            match env_uuid {
+                Some(id) => jobs.get(id).cloned().into_iter().collect(),
+                None => jobs.values().cloned().collect(),
+            }
+        };
+
+        if targets.is_empty() {
+            return TrimMemoryReport::default();
+        }
+
+        tokio::task::spawn_blocking(move || {
+            let mut report = TrimMemoryReport::default();
+            for job in targets {
+                let (procs, bytes) = job.trim_working_set();
+                if procs > 0 {
+                    report.environments_trimmed += 1;
+                    report.processes_trimmed += procs;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                }
+            }
+            report
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub async fn trim_working_set(&self, _env_uuid: Option<&str>) -> TrimMemoryReport {
+        TrimMemoryReport::default()
+    }
+
     #[cfg(not(target_os = "windows"))]
     pub async fn remove(&self, _env_uuid: &str) {}
 
@@ -206,6 +321,15 @@ mod tests {
         let _ = child.kill(); let _ = child.wait();
         assert_eq!(result.unwrap(), Some(true));
         assert!(manager.jobs.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trim_working_set_returns_zero_when_empty() {
+        let manager = JobManager::new();
+        let report = manager.trim_working_set(None).await;
+        assert_eq!(report.environments_trimmed, 0);
+        assert_eq!(report.processes_trimmed, 0);
+        assert_eq!(report.reclaimed_bytes, 0);
     }
 }
 

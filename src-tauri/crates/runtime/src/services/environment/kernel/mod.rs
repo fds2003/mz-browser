@@ -121,6 +121,10 @@ impl KernelRuntime {
                 let statuses = self.status_manager.get_all_statuses().await;
                 Ok(EnvironmentCommandResponse::AllStatuses { statuses })
             }
+            EnvironmentCommandRequest::TrimMemory { env_uuid } => {
+                let report = self.job_manager.trim_working_set(env_uuid.as_deref()).await;
+                Ok(EnvironmentCommandResponse::MemoryTrimmed { report })
+            }
         }
     }
 

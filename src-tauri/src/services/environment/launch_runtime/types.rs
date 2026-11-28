@@ -16,6 +16,7 @@ pub(super) struct EnvironmentLaunchDetail {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct EnvironmentInfoLike {
+    #[allow(dead_code)]
     pub id: Option<i32>,
     pub uuid: String,
     pub name: Option<String>,

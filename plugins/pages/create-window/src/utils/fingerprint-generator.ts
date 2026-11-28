@@ -319,7 +319,7 @@ export function generateRandomFontList(includeChinese = false): string[] {
  */
 export function generateFontListConfig(
   mode: 'system' | 'random' | 'ua-match',
-  system: string = 'Windows',
+  _system: string = 'Windows',
   includeChinese = false,
 ): FontListConfig {
   if (mode === 'system') {

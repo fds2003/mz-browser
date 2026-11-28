@@ -13,7 +13,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { useEnvironmentDialogStore } from '../stores';
-import { setEnvironmentAccounts, listAccounts, AccountItem } from '../api';
+import { setEnvironmentAccounts, listAccounts, type AccountItem } from '../api';
 
 // 根据平台 URL 获取 Font Awesome 图标
 function getPlatformIcon(platform: string): React.ReactNode {

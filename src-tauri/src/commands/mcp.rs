@@ -70,3 +70,11 @@ pub async fn rotate_mcp_access_token(app: AppHandle) -> Result<(), String> {
     config.access_token = new_access_token();
     save_config(&app, &config)
 }
+
+/// 返回当前可执行文件路径，用于生成 Claude Desktop 等 Stdio 客户端的 MCP 配置。
+#[tauri::command]
+pub fn get_mcp_stdio_exe_path() -> Result<String, String> {
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
+}

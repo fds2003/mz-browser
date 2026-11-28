@@ -10,6 +10,7 @@ pub mod manager;
 pub mod rpa_bridge;
 mod security;
 pub mod server;
+pub mod stdio_bridge;
 pub mod tools;
 
 pub use manager::McpManager;

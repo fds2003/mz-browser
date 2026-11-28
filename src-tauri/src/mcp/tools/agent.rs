@@ -37,6 +37,17 @@ pub struct ExtractInput {
     /// Maximum text characters to return (1..=50000, default 12000).
     pub max_chars: Option<usize>,
 }
+#[derive(Default, Deserialize, JsonSchema)]
+pub struct WaitForInput {
+    pub env_uuid: String,
+    pub page_id: String,
+    /// Optional CSS selector to wait for.
+    pub selector: Option<String>,
+    /// Optional text substring to wait for in page body.
+    pub text: Option<String>,
+    /// Timeout in milliseconds (100..=15000, default 5000).
+    pub timeout_ms: Option<u64>,
+}
 #[derive(Serialize, JsonSchema)]
 pub struct ReadOutput {
     pub data: Value,
@@ -48,6 +59,7 @@ pub(crate) struct Tabs;
 pub(crate) struct Snapshot;
 pub(crate) struct Screenshot;
 pub(crate) struct Extract;
+pub(crate) struct WaitFor;
 
 pub fn routes(pages: bool) -> Vec<ToolRoute<McpServer>> {
     let mut router = ToolRouter::new()
@@ -58,7 +70,8 @@ pub fn routes(pages: bool) -> Vec<ToolRoute<McpServer>> {
             .with_async_tool::<Tabs>()
             .with_async_tool::<Snapshot>()
             .with_async_tool::<Screenshot>()
-            .with_async_tool::<Extract>();
+            .with_async_tool::<Extract>()
+            .with_async_tool::<WaitFor>();
     }
     router.into_iter().collect()
 }
@@ -114,6 +127,12 @@ read_tool!(
     "mz_browser_extract",
     "Extract visible text, page title, and http(s) links from an authorized page (optionally scoped by CSS selector); never reads input/password values."
 );
+read_tool!(
+    WaitFor,
+    WaitForInput,
+    "mz_browser_wait_for",
+    "Wait until a CSS selector or text substring appears on an authorized page (up to timeout_ms, default 5000ms)."
+);
 
 impl AsyncTool<McpServer> for ListAuthorized {
     async fn invoke(service: &McpServer, _: Self::Parameter) -> Result<ReadOutput, McpToolError> {
@@ -138,7 +157,7 @@ mod tests {
     #[test]
     fn page_tools_are_opt_in_and_legacy_management_tools_are_not_registered() {
         assert_eq!(routes(false).len(), 2);
-        assert_eq!(routes(true).len(), 6);
+        assert_eq!(routes(true).len(), 7);
     }
 }
 impl AsyncTool<McpServer> for Status {
@@ -208,6 +227,28 @@ impl AsyncTool<McpServer> for Extract {
                 &input.page_id,
                 input.selector.as_deref(),
                 max_chars,
+            )
+            .await?,
+        })
+    }
+}
+impl AsyncTool<McpServer> for WaitFor {
+    async fn invoke(
+        service: &McpServer,
+        input: Self::Parameter,
+    ) -> Result<ReadOutput, McpToolError> {
+        if input.page_id.is_empty() || input.page_id.len() > 128 {
+            return Err(McpToolError::invalid_params("Invalid page_id"));
+        }
+        let timeout_ms = input.timeout_ms.unwrap_or(5_000);
+        Ok(ReadOutput {
+            data: browser::wait_for_page(
+                service,
+                &input.env_uuid,
+                &input.page_id,
+                input.selector.as_deref(),
+                input.text.as_deref(),
+                timeout_ms,
             )
             .await?,
         })

@@ -694,6 +694,96 @@ pub async fn read_extract(
     result
 }
 
+pub async fn wait_for(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    selector: Option<&str>,
+    text: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Value, McpToolError> {
+    let clean_selector = selector.map(str::trim).filter(|s| !s.is_empty());
+    let clean_text = text.map(str::trim).filter(|s| !s.is_empty());
+    if clean_selector.is_none() && clean_text.is_none() {
+        return Err(McpToolError::invalid_params(
+            "At least one of selector or text must be provided",
+        ));
+    }
+    if clean_selector.is_some_and(|s| s.len() > 512) || clean_text.is_some_and(|s| s.len() > 512) {
+        return Err(McpToolError::invalid_params("selector or text is too long"));
+    }
+    if !(100..=15_000).contains(&timeout_ms) {
+        return Err(McpToolError::invalid_params(
+            "timeout_ms must be between 100 and 15000",
+        ));
+    }
+
+    let sel_literal = serde_json::to_string(&clean_selector).unwrap_or_else(|_| "null".to_string());
+    let text_literal = serde_json::to_string(&clean_text).unwrap_or_else(|_| "null".to_string());
+    let expression = format!(
+        r#"(() => {{
+  const sel = {sel_literal};
+  const txt = {text_literal};
+  if (sel && !document.querySelector(sel)) return false;
+  if (txt && !(document.body?.innerText || document.documentElement?.innerText || '').includes(txt)) return false;
+  return true;
+}})()"#
+    );
+
+    let (page, session) = attach_and_verify(conn, origins, page_id).await?;
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_millis(timeout_ms);
+
+    loop {
+        let eval = conn
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true, "awaitPromise": false }),
+                Some(&session),
+            )
+            .await?;
+        if eval.get("exceptionDetails").is_some() {
+            return Err(err(code::COMMAND_FAILED));
+        }
+        if eval
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let final_url = verify_page_unchanged(conn, origins, &page, &session)
+                .await
+                .unwrap_or_else(|_| page.url.clone());
+            return Ok(json!({
+                "ok": true,
+                "pageId": page.target_id,
+                "url": public_url(&final_url),
+                "matched": true,
+                "elapsedMs": start.elapsed().as_millis() as u64,
+            }));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(McpToolError::upstream("Timed out waiting for condition"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+pub async fn read_wait_for(
+    endpoint: &str,
+    origins: &[String],
+    page_id: &str,
+    selector: Option<&str>,
+    text: Option<&str>,
+    timeout_ms: u64,
+    full_access: bool,
+) -> Result<Value, McpToolError> {
+    let mut conn = CdpConnection::connect(endpoint).await?.with_full_access(full_access);
+    let result = wait_for(&mut conn, origins, page_id, selector, text, timeout_ms).await;
+    conn.close().await;
+    result
+}
+
 /// Connects, runs `tabs` (when `page_id` is `None`) or `snapshot`, then detaches.
 pub async fn read(
     endpoint: &str,
@@ -1048,5 +1138,30 @@ mod tests {
         let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
         let moved = snapshot(&mut conn, &origins(), "A").await;
         assert!(matches!(moved, Err(McpToolError::Upstream(m)) if m == code::PAGE_CHANGED));
+    }
+
+    #[tokio::test]
+    async fn wait_for_validates_params_and_returns_match() {
+        let url = fake_kernel(vec![
+            (
+                "Target.getTargets",
+                json!({"targetInfos":[{"targetId":"A","type":"page","title":"t","url":"https://example.com/x"}]}),
+            ),
+            ("Target.attachToTarget", json!({"sessionId":"S"})),
+            ("Page.getFrameTree", json!({"frameTree":{"frame":{"url":"https://example.com/x"}}})),
+            ("Runtime.evaluate", json!({"result":{"value":true}})),
+            ("Target.getTargetInfo", json!({"targetInfo":{"url":"https://example.com/x"}})),
+        ])
+        .await;
+        let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
+        assert!(matches!(
+            wait_for(&mut conn, &origins(), "A", None, None, 5000).await,
+            Err(McpToolError::InvalidParams(_))
+        ));
+        let ok = wait_for(&mut conn, &origins(), "A", Some("#ready"), None, 1000)
+            .await
+            .unwrap();
+        assert_eq!(ok["matched"], true);
+        assert_eq!(ok["ok"], true);
     }
 }

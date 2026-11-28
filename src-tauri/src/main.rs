@@ -12,6 +12,10 @@ pub fn disable_env_var() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(stdio_cfg) = mz_browser_lib::mcp::stdio_bridge::parse_args(std::env::args().skip(1))? {
+        return mz_browser_lib::mcp::stdio_bridge::run_stdio_bridge(stdio_cfg).await;
+    }
+
     // 在程序最开始就尝试初始化日志
     // 即使程序崩溃，也尽可能记录信息
     let _ = std::panic::set_hook(Box::new(|panic_info| {

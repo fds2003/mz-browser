@@ -92,6 +92,7 @@ pub fn register_handles() -> impl Fn(Invoke<tauri::Wry>) -> bool + Send + Sync +
         local_extensions::enable_local_extension,
         mcp::get_mcp_config,
         mcp::get_mcp_access_token,
+        mcp::get_mcp_stdio_exe_path,
         mcp::rotate_mcp_access_token,
         mcp::mcp_rpa_respond,
         mcp::update_mcp_config,

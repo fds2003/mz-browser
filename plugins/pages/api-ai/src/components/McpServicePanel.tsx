@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { invoke } from '@/lib/tauri';
 import { getMcpAccessToken } from '../api';
 import type { McpConfigSnapshot, UpdateMcpConfigRequest } from '../types';
 import { ApiServiceSkeleton } from './api-service-skeleton';
@@ -65,48 +66,91 @@ export function McpServicePanel({
 }
 
 function AiQuickConnect({ config }: { config: McpConfigSnapshot }) {
-  const [copiedKind, setCopiedKind] = useState<'json' | 'prompt' | null>(null);
+  const [copiedKind, setCopiedKind] = useState<'mcp' | 'stdio' | 'json' | 'prompt' | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const copyConfig = async (kind: 'json' | 'prompt') => {
+  const mcpEndpoint = config.endpoint.replace(/\/api\/v1\/?$/, '') + '/mcp';
+
+  const copyConfig = async (kind: 'mcp' | 'stdio' | 'json' | 'prompt') => {
     if (busy) return;
     setBusy(true);
     try {
       const token = await getMcpAccessToken();
-      const text =
-        kind === 'json'
-          ? JSON.stringify(
-              {
-                name: 'mz-browser',
-                endpoint: config.endpoint,
-                tools_list_url: `${config.endpoint}/tools`,
-                tool_call_url_template: `${config.endpoint}/tools/{tool_name}`,
+      let text = '';
+      if (kind === 'mcp') {
+        text = JSON.stringify(
+          {
+            mcpServers: {
+              'mz-browser': {
+                url: mcpEndpoint,
+                serverUrl: mcpEndpoint,
                 headers: {
                   Authorization: `Bearer ${token}`,
-                  'Content-Type': 'application/json',
-                },
-                enabled_tiers: {
-                  page_tools: config.pageToolsEnabled,
-                  act_tools: config.actToolsEnabled,
-                  full_page_access: config.fullPageAccessEnabled,
-                  manage_tools: config.manageToolsEnabled,
                 },
               },
-              null,
-              2
-            )
-          : [
-              '你可以通过 MZ-Browser 本机 HTTP 接口控制指纹浏览器：',
-              `- 接口根地址：${config.endpoint}`,
-              `- 鉴权请求头：Authorization: Bearer ${token}`,
-              `- 1) 先调用 GET ${config.endpoint}/tools 获取当前权限下可用工具与说明`,
-              `- 2) 调用 POST ${config.endpoint}/tools/{tool_name} 执行工具（JSON 请求体）`,
-              '- 常用页面工具：mz_browser_tabs / mz_browser_snapshot / mz_browser_extract / mz_browser_screenshot / mz_browser_click / mz_browser_type / mz_browser_scroll / mz_browser_fill_bound_account（自动填入环境已绑定的平台账号密码，不暴露明文）',
-            ].join('\n');
+            },
+          },
+          null,
+          2
+        );
+      } else if (kind === 'stdio') {
+        const exePath = await invoke<string>('get_mcp_stdio_exe_path');
+        text = JSON.stringify(
+          {
+            mcpServers: {
+              'mz-browser': {
+                command: exePath,
+                args: ['--mcp-stdio', '--url', mcpEndpoint, '--token', token],
+              },
+            },
+          },
+          null,
+          2
+        );
+      } else if (kind === 'json') {
+        text = JSON.stringify(
+          {
+            name: 'mz-browser',
+            mcp_url: mcpEndpoint,
+            endpoint: config.endpoint,
+            tools_list_url: `${config.endpoint}/tools`,
+            tool_call_url_template: `${config.endpoint}/tools/{tool_name}`,
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            enabled_tiers: {
+              page_tools: config.pageToolsEnabled,
+              act_tools: config.actToolsEnabled,
+              full_page_access: config.fullPageAccessEnabled,
+              manage_tools: config.manageToolsEnabled,
+            },
+          },
+          null,
+          2
+        );
+      } else {
+        text = [
+          '你可以通过 MZ-Browser 标准 MCP 或本机 HTTP 接口控制指纹浏览器：',
+          `- 标准 MCP 端点（Streamable HTTP，兼容 Antigravity / AGY / Cursor / Claude / Cherry Studio）：${mcpEndpoint}`,
+          `- REST HTTP 根地址：${config.endpoint}`,
+          `- 鉴权请求头：Authorization: Bearer ${token}`,
+          `- HTTP 调用方式：先 GET ${config.endpoint}/tools 获取可用工具，再 POST ${config.endpoint}/tools/{tool_name}`,
+          '- 常用页面工具：mz_browser_tabs / mz_browser_snapshot / mz_browser_wait_for / mz_browser_extract / mz_browser_screenshot / mz_browser_click / mz_browser_type / mz_browser_scroll / mz_browser_fill_bound_account（自动填入环境已绑定的平台账号密码，不暴露明文）',
+        ].join('\n');
+      }
 
       await navigator.clipboard.writeText(text);
       setCopiedKind(kind);
-      toast.success(kind === 'json' ? '已复制 AI 接入配置 JSON（含令牌）' : '已复制 AI 系统提示词（含令牌）');
+      toast.success(
+        kind === 'mcp'
+          ? '已复制标准 MCP HTTP 配置（Antigravity / AGY / Cursor / Cherry Studio）'
+          : kind === 'stdio'
+            ? '已复制 Stdio 桥接配置（Claude Desktop 等本地命令客户端）'
+            : kind === 'json'
+              ? '已复制 HTTP API 配置 JSON（含令牌）'
+              : '已复制 AI 系统提示词（含令牌）'
+      );
       window.setTimeout(() => setCopiedKind((cur) => (cur === kind ? null : cur)), 2000);
     } catch (error) {
       toast.error(`复制失败: ${error instanceof Error ? error.message : String(error)}`);
@@ -122,13 +166,33 @@ function AiQuickConnect({ config }: { config: McpConfigSnapshot }) {
           <Sparkles className="h-4 w-4" />
         </div>
         <div className="min-w-0">
-          <h4 className="text-sm font-semibold text-foreground">AI 一键接入</h4>
+          <h4 className="text-sm font-semibold text-foreground">AI 一键接入（MCP / HTTP）</h4>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            一键复制包含本地地址与 Bearer 令牌的连接配置或提示词，直接粘贴给外部 AI Agent / 工作流使用
+            支持 Antigravity (AGY)、Cursor、Claude Desktop (Stdio)、Cherry Studio 标准 MCP 协议及 REST HTTP API
           </p>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <Button
+          type="button"
+          variant="default"
+          size="sm"
+          disabled={busy}
+          onClick={() => void copyConfig('mcp')}
+        >
+          {copiedKind === 'mcp' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          复制 MCP 配置 (HTTP)
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={busy}
+          onClick={() => void copyConfig('stdio')}
+        >
+          {copiedKind === 'stdio' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+          复制 Stdio 配置 (Claude)
+        </Button>
         <Button
           type="button"
           variant="outline"
@@ -137,7 +201,7 @@ function AiQuickConnect({ config }: { config: McpConfigSnapshot }) {
           onClick={() => void copyConfig('json')}
         >
           {copiedKind === 'json' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          一键复制 JSON 配置
+          复制 HTTP 配置
         </Button>
         <Button
           type="button"
@@ -147,7 +211,7 @@ function AiQuickConnect({ config }: { config: McpConfigSnapshot }) {
           onClick={() => void copyConfig('prompt')}
         >
           {copiedKind === 'prompt' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-          复制 AI 接入提示词
+          复制 AI 提示词
         </Button>
       </div>
     </div>

@@ -492,6 +492,64 @@ pub async fn read_extract(
     result
 }
 
+pub async fn read_wait_for(
+    endpoint: &str,
+    origins: &[String],
+    page_id: &str,
+    selector: Option<&str>,
+    text: Option<&str>,
+    timeout_ms: u64,
+    full_access: bool,
+) -> Result<Value, McpToolError> {
+    let clean_selector = selector.map(str::trim).filter(|s| !s.is_empty());
+    let clean_text = text.map(str::trim).filter(|s| !s.is_empty());
+    if clean_selector.is_none() && clean_text.is_none() {
+        return Err(invalid("At least one of selector or text must be provided"));
+    }
+    if clean_selector.is_some_and(|s| s.len() > 512) || clean_text.is_some_and(|s| s.len() > 512) {
+        return Err(invalid("selector or text is too long"));
+    }
+    if !(100..=15_000).contains(&timeout_ms) {
+        return Err(invalid("timeout_ms must be between 100 and 15000"));
+    }
+    let sel_literal = serde_json::to_string(&clean_selector).unwrap_or_else(|_| "null".to_string());
+    let text_literal = serde_json::to_string(&clean_text).unwrap_or_else(|_| "null".to_string());
+    let fn_decl = format!(
+        r#"function () {{
+  const sel = {sel_literal};
+  const txt = {text_literal};
+  if (sel && !document.querySelector(sel)) return false;
+  if (txt && !(document.body?.innerText || document.documentElement?.innerText || '').includes(txt)) return false;
+  return true;
+}}"#
+    );
+    let mut page = BidiPage::connect(endpoint, full_access).await?;
+    let result = async {
+        let context = authorized_page(&mut page, origins, page_id).await?;
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let value = page.call(&context.id, &fn_decl, vec![]).await?;
+            if value.get("value").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(json!({
+                    "ok": true,
+                    "pageId": context.id,
+                    "url": public_url(&context.url),
+                    "matched": true,
+                    "elapsedMs": start.elapsed().as_millis() as u64,
+                }));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(upstream("Timed out waiting for condition"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    .await;
+    page.close().await;
+    result
+}
+
 pub async fn scroll(
     page: &mut BidiPage,
     origins: &[String],

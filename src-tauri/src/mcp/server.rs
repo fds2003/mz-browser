@@ -1,24 +1,42 @@
-//! 本机 HTTP 控制服务：只监听 127.0.0.1，所有请求先经过 security::guard（Host、Origin、令牌、大小），
-//! 接口见 http_api。模块名沿用 mcp，但已经不再提供 MCP 协议。
+//! 本机控制服务：只监听 127.0.0.1，所有请求先经过 security::guard（Host、Origin、令牌、大小），
+//! 同时提供标准 MCP Streamable HTTP 端点（`/mcp`）与本机 REST HTTP 接口（`/api/v1`）。
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::{Router, extract::State, middleware, response::IntoResponse, routing::get};
+use rmcp::{
+    ServerHandler,
+    handler::server::tool::{ToolCallContext, ToolRouter},
+    model::{
+        CallToolRequestParams, CallToolResult, Implementation, ListToolsResult,
+        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerInfo, Tool,
+    },
+    service::{RequestContext, RoleServer},
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
-use crate::mcp::{bridge::LocalApiBridge, config::McpServerRuntimeConfig, security};
+use crate::mcp::{bridge::LocalApiBridge, config::McpServerRuntimeConfig, security, tools};
 
 #[derive(Clone)]
 pub struct McpServer {
     bridge: Arc<LocalApiBridge>,
     config: Arc<McpServerRuntimeConfig>,
+    tool_router: ToolRouter<Self>,
 }
 
 impl McpServer {
     pub fn new(config: &McpServerRuntimeConfig) -> Self {
+        let mut tool_router = ToolRouter::new();
+        for route in tools::routes(&config.access) {
+            tool_router.add_route(route);
+        }
         Self {
             bridge: Arc::new(LocalApiBridge::new()),
             config: Arc::new(config.clone()),
+            tool_router,
         }
     }
 
@@ -93,6 +111,46 @@ impl McpServer {
     }
 }
 
+impl ServerHandler for McpServer {
+    fn get_info(&self) -> ServerInfo {
+        let mut server_info = Implementation::default();
+        server_info.name = "mz-browser".into();
+        server_info.version = env!("CARGO_PKG_VERSION").into();
+
+        let mut info = ServerInfo::default();
+        info.protocol_version = ProtocolVersion::V_2025_03_26;
+        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        info.server_info = server_info;
+        info.instructions = Some(super::http_api::instructions(&self.config.access));
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, rmcp::ErrorData> {
+        Ok(ListToolsResult {
+            tools: self.tool_router.list_all(),
+            next_cursor: None,
+            meta: None,
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> std::result::Result<CallToolResult, rmcp::ErrorData> {
+        let ctx = ToolCallContext::new(self, request, context);
+        self.tool_router.call(ctx).await
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        self.tool_router.get(name).cloned()
+    }
+}
+
 pub struct McpServerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<()>,
@@ -142,11 +200,22 @@ pub async fn spawn_mcp_server(config: McpServerRuntimeConfig) -> Result<McpServe
 }
 
 pub(crate) fn build_app(state: Arc<McpServerRuntimeConfig>) -> Router {
-    let http_api = super::http_api::router(Arc::new(McpServer::new(&state)));
+    let mcp_server = McpServer::new(&state);
+    let http_api = super::http_api::router(Arc::new(mcp_server.clone()));
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(mcp_server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig {
+            stateful_mode: true,
+            json_response: false,
+            ..Default::default()
+        },
+    );
 
     Router::new()
         .route("/health", get(health_handler))
         .nest_service("/api/v1", http_api)
+        .nest_service("/mcp", mcp_service)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security::guard,
@@ -245,11 +314,36 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(names, ["mz_list_authorized_environments", "mz_get_authorized_environment_status"]);
-        // MCP 协议的入口已经去掉
+        // 标准 MCP 协议入口：未授权被拦截，携带令牌可正常 initialize
         assert_eq!(
-            client.post(format!("{url}/mcp")).bearer_auth(&token).body("{}").send().await.unwrap().status(),
-            StatusCode::NOT_FOUND
+            client.post(format!("{url}/mcp")).body("{}").send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
         );
+        let init_res = client
+            .post(format!("{url}/mcp"))
+            .bearer_auth(&token)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .body(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": { "name": "test-client", "version": "1.0.0" }
+                    }
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        assert!(init_res.headers().contains_key("mcp-session-id"));
+        let body_text = init_res.text().await.unwrap();
+        assert!(body_text.contains("mz-browser"));
         server.abort();
     }
 

@@ -130,6 +130,45 @@ pub(crate) async fn extract_page(
     .await
 }
 
+pub(crate) async fn wait_for_page(
+    service: &McpServer,
+    env_uuid: &str,
+    page_id: &str,
+    selector: Option<&str>,
+    text: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Value, McpToolError> {
+    let page_id = page_id.to_string();
+    let selector = selector.map(ToOwned::to_owned);
+    let text = text.map(ToOwned::to_owned);
+    run_page_read(service, env_uuid, "wait_for", move |endpoint, full_access| async move {
+        if bidi_page::is_gecko_endpoint(&endpoint) {
+            bidi_page::read_wait_for(
+                &endpoint,
+                ANY_SITE,
+                &page_id,
+                selector.as_deref(),
+                text.as_deref(),
+                timeout_ms,
+                full_access,
+            )
+            .await
+        } else {
+            cdp::read_wait_for(
+                &endpoint,
+                ANY_SITE,
+                &page_id,
+                selector.as_deref(),
+                text.as_deref(),
+                timeout_ms,
+                full_access,
+            )
+            .await
+        }
+    })
+    .await
+}
+
 /// One page action of the "act" tier.
 pub(crate) enum ActOp<'a> {
     Navigate { page_id: &'a str, url: &'a str },

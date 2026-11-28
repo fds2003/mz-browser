@@ -1,7 +1,7 @@
 {
   "name": "mz-browser",
   "private": true,
-  "version": "0.0.4",
+  "version": "0.0.5",
   "type": "module",
   "scripts": {
     "typecheck:regression": "tsc --noEmit -p tsconfig.regression.json",

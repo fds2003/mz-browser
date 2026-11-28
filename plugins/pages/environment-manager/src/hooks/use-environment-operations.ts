@@ -75,7 +75,7 @@ export function useEnvironmentOperations(onComplete?: () => void): UseEnvironmen
     message: '',
   });
 
-  const { isRunning, refreshStatus, setStatus, triggerShake } = useRunningEnvsStore();
+  const { isRunning, refreshStatus, setStatus, setError, clearError, triggerShake } = useRunningEnvsStore();
 
   useEffect(() => {
     let mounted = true;
@@ -110,13 +110,23 @@ export function useEnvironmentOperations(onComplete?: () => void): UseEnvironmen
   const startEnvironment = async (id: string, displayId: string): Promise<Environment> => {
     setSubmitting(true);
     setLoadingEnvUuid(id);
+    clearError(id);
     try {
       await startEnvironmentRuntime(id, displayId);
       await refreshStatus(id);
       return {} as Environment;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      toast.error(message || '启动失败');
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === 'string'
+            ? error
+            : error && typeof error === 'object' && 'message' in error
+              ? String((error as { message: unknown }).message)
+              : String(error);
+      const displayMsg = message && message !== '[object Object]' ? message : '启动失败';
+      setError(id, displayMsg);
+      toast.error(displayMsg);
       await refreshStatus(id);
       throw error;
     } finally {

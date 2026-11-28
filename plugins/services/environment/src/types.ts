@@ -101,7 +101,8 @@ export interface KernelPrepareStatusPayload {
 
 export interface EnvConnectionPayload {
   env_id: string;
-  status: 'connected' | 'disconnected';
+  status: 'connected' | 'disconnected' | 'error';
+  error?: string;
 }
 
 export type EnvironmentStatus =

@@ -1,18 +1,29 @@
 import { create } from 'zustand';
 import { invoke } from '@/lib/tauri';
 import { listen } from '@tauri-apps/api/event';
+import { toast } from 'sonner';
 import type { EnvConnectionPayload, EnvironmentStatus } from './types';
 
 export const ENV_CONNECTION_STATUS_EVENT = 'env-connection-status';
+export const ENV_LAUNCH_FAILED_EVENT = 'environment.launch_failed';
+
+interface LaunchFailedPayload {
+  env_uuid?: string;
+  stage?: string;
+  error?: string;
+}
 
 interface RunningEnvsState {
   statusCache: Map<string, EnvironmentStatus>;
+  errorCache: Map<string, string>;
   shakeCache: Map<string, number>;
   isRunning: (envId: string) => boolean;
   isStarting: (envId: string) => boolean;
   isStopping: (envId: string) => boolean;
   getStatus: (envId: string) => EnvironmentStatus | undefined;
   setStatus: (envId: string, status: EnvironmentStatus) => void;
+  setError: (envId: string, message: string) => void;
+  clearError: (envId: string) => void;
   triggerShake: (envId: string) => void;
   isShaking: (envId: string) => boolean;
   refreshStatus: (envId: string) => Promise<void>;
@@ -22,6 +33,7 @@ interface RunningEnvsState {
 
 export const useRunningEnvsStore = create<RunningEnvsState>((set, get) => ({
   statusCache: new Map(),
+  errorCache: new Map(),
   shakeCache: new Map(),
 
   isRunning: (envId) => get().statusCache.get(envId) === 'running',
@@ -33,7 +45,31 @@ export const useRunningEnvsStore = create<RunningEnvsState>((set, get) => ({
     set((state) => {
       const next = new Map(state.statusCache);
       next.set(envId, status);
-      return { statusCache: next };
+      let nextErrors = state.errorCache;
+      if ((status === 'running' || status === 'starting') && state.errorCache.has(envId)) {
+        nextErrors = new Map(state.errorCache);
+        nextErrors.delete(envId);
+      }
+      return { statusCache: next, errorCache: nextErrors };
+    });
+  },
+
+  setError: (envId, message) => {
+    set((state) => {
+      const nextErrors = new Map(state.errorCache);
+      nextErrors.set(envId, message);
+      const nextStatus = new Map(state.statusCache);
+      nextStatus.set(envId, 'error');
+      return { errorCache: nextErrors, statusCache: nextStatus };
+    });
+  },
+
+  clearError: (envId) => {
+    set((state) => {
+      if (!state.errorCache.has(envId)) return state;
+      const nextErrors = new Map(state.errorCache);
+      nextErrors.delete(envId);
+      return { errorCache: nextErrors };
     });
   },
 
@@ -71,7 +107,12 @@ export const useRunningEnvsStore = create<RunningEnvsState>((set, get) => ({
         } else {
           next.delete(envId);
         }
-        return { statusCache: next };
+        let nextErrors = state.errorCache;
+        if ((status === 'running' || status === 'starting') && state.errorCache.has(envId)) {
+          nextErrors = new Map(state.errorCache);
+          nextErrors.delete(envId);
+        }
+        return { statusCache: next, errorCache: nextErrors };
       });
     } catch (error) {
       console.error(`[EnvironmentService] Failed to refresh status for ${envId}:`, error);
@@ -92,8 +133,35 @@ export const useRunningEnvsStore = create<RunningEnvsState>((set, get) => ({
   initListener: async () => {
     await get().refreshAllStatuses();
 
-    return listen<EnvConnectionPayload>(ENV_CONNECTION_STATUS_EVENT, async (event) => {
-      await get().refreshStatus(event.payload.env_id);
+    const unlistenConn = await listen<EnvConnectionPayload>(ENV_CONNECTION_STATUS_EVENT, async (event) => {
+      const { env_id, status, error } = event.payload;
+      if (status === 'error' && error) {
+        const prev = get().errorCache.get(env_id);
+        get().setError(env_id, error);
+        if (prev !== error) {
+          toast.error(`浏览器启动/连接异常: ${error}`);
+        }
+      }
+      await get().refreshStatus(env_id);
     });
+
+    const unlistenLaunchFailed = await listen<LaunchFailedPayload>(ENV_LAUNCH_FAILED_EVENT, async (event) => {
+      const envId = event.payload.env_uuid;
+      const errMsg = event.payload.error || '浏览器启动失败';
+      if (envId) {
+        const prev = get().errorCache.get(envId);
+        get().setError(envId, errMsg);
+        if (prev !== errMsg) {
+          toast.error(`启动失败: ${errMsg}`);
+        }
+      } else {
+        toast.error(`启动失败: ${errMsg}`);
+      }
+    });
+
+    return () => {
+      unlistenConn();
+      unlistenLaunchFailed();
+    };
   },
 }));

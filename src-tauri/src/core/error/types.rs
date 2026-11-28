@@ -776,13 +776,8 @@ impl Error {
 
     /// 格式化为前端错误信息
     ///
-    /// - 开发环境：返回完整错误信息（错误码 + 描述）
-    /// - 生产环境：只返回错误码
+    /// 返回错误码与可读原因，避免生产环境仅显示纯数字错误码导致无法定位启动失败原因。
     pub(super) fn format_for_frontend(&self) -> String {
-        if cfg!(debug_assertions) {
-            self.to_string()
-        } else {
-            format!("[{}]", self.code())
-        }
+        self.to_string()
     }
 }

@@ -600,6 +600,7 @@ export const EnvironmentTableRow = memo(function EnvironmentTableRow({
 
   // 仅订阅当前行的运行状态，避免其他环境状态变化触发整表重渲染
   const currentStatus = useRunningEnvsStore((s) => s.statusCache.get(environment.uuid));
+  const launchError = useRunningEnvsStore((s) => s.errorCache.get(environment.uuid));
   const isShaking = useRunningEnvsStore((s) => {
     const timestamp = s.shakeCache.get(environment.uuid);
     return !!timestamp && Date.now() - timestamp < 500;
@@ -757,12 +758,9 @@ export const EnvironmentTableRow = memo(function EnvironmentTableRow({
         setIsLocalStopping(true);
       }
       await operations.toggleEnvironment(environment.uuid, String(index));
-    } catch (e) {
-      // 失败时重置本地停止状态
+    } catch {
+      // 失败时重置本地停止状态（具体错误提示已由 startEnvironment / stopEnvironment 统一弹出）
       setIsLocalStopping(false);
-      toast.error(
-        e instanceof Error ? e.message : t('table.actions.toggleFailed') || '切换状态失败'
-      );
     }
   };
 
@@ -1011,6 +1009,7 @@ export const EnvironmentTableRow = memo(function EnvironmentTableRow({
           <>
             <button
               onClick={handleToggle}
+              title={currentStatus === 'error' && launchError ? launchError : undefined}
               disabled={environment.uuid === operations.loadingEnvUuid || isStarting || isLocalStopping || isStopping}
               className={`px-3 py-1 text-[11px] font-bold transition-all rounded-md border flex items-center gap-1.5 ${
                 environment.uuid === operations.loadingEnvUuid || isStarting || isLocalStopping || isStopping
